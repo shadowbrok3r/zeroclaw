@@ -12,7 +12,7 @@ use crate::ws_approval::{PendingApprovals, WsApprovalChannel};
 use axum::{
     Extension,
     extract::{
-        Query, State, WebSocketUpgrade,
+        ConnectInfo, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, header},
@@ -20,6 +20,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,15 +145,47 @@ fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) ->
     None
 }
 
+/// True for a loopback peer presenting this run's admin token, the gate `/admin/*` uses.
+fn is_local_admin(
+    state: &AppState,
+    peer: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> bool {
+    peer.is_some_and(|Extension(ConnectInfo(peer))| crate::require_localhost(peer).is_ok())
+        && crate::require_gateway_admin_token(state, headers).is_ok()
+}
+
+/// Echo `Sec-WebSocket-Protocol` when the client asks for ours.
+fn with_chat_protocol(ws: WebSocketUpgrade, headers: &HeaderMap) -> WebSocketUpgrade {
+    if headers
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|protos| protos.split(',').any(|p| p.trim() == WS_PROTOCOL))
+    {
+        ws.protocols([WS_PROTOCOL])
+    } else {
+        ws
+    }
+}
+
 /// GET /ws/chat — WebSocket upgrade for agent chat
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_ws_chat(
     State(state): State<AppState>,
     dashboard: Option<Extension<Arc<crate::dashboard_session::DashboardAuth>>>,
     core: Option<Extension<crate::core_rpc::CoreRpc>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(params): Query<WsQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    // Loopback peer with the admin token: a resume-only socket on the session's stored agent.
+    if is_local_admin(&state, peer.as_ref(), &headers) {
+        let requested = params.session_id.unwrap_or_default();
+        return with_chat_protocol(ws, &headers)
+            .on_upgrade(move |socket| handle_local_admin_socket(socket, state, requested))
+            .into_response();
+    }
     // A scoped dashboard session chats through the core, as its own
     // principal, whenever this gateway runs inside the daemon: the core
     // applies the account's grants and keeps the conversation as its own.
@@ -216,16 +249,7 @@ pub async fn handle_ws_chat(
         None
     };
 
-    // Echo Sec-WebSocket-Protocol if the client requests our sub-protocol.
-    let ws = if headers
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|protos| protos.split(',').any(|p| p.trim() == WS_PROTOCOL))
-    {
-        ws.protocols([WS_PROTOCOL])
-    } else {
-        ws
-    };
+    let ws = with_chat_protocol(ws, &headers);
 
     // Reject the upgrade up-front when the client didn't pick an agent.
     // No default — every WS session is bound to an explicit agent.
@@ -268,6 +292,7 @@ pub async fn handle_ws_chat(
     let caller = SocketCaller {
         approval_subject: auth_subject,
         session: session_watch,
+        local_admin: false,
     };
     ws.on_upgrade(move |socket| {
         handle_socket(
@@ -596,6 +621,121 @@ struct SocketCaller {
     /// The dashboard session that opened the socket, if one did. The socket
     /// closes when the session stops admitting it.
     session: Option<crate::dashboard_session::SessionWatch>,
+    /// Opened by a loopback peer with this run's admin token: resume-only, nothing stamped.
+    local_admin: bool,
+}
+
+const WS_CLOSE_NORMAL: u16 = 1000;
+
+/// The error frame a local-admin socket gets when its session does not exist.
+fn session_not_found_frame(session_key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "error",
+        "code": "SESSION_NOT_FOUND",
+        "message": format!("no session {session_key}; a local admin socket only resumes an existing session"),
+    })
+}
+
+fn restore_unavailable_frame() -> serde_json::Value {
+    serde_json::json!({
+        "type": "error",
+        "message": "session restore unavailable; retry the connection",
+        "code": "SESSION_RESTORE_UNAVAILABLE"
+    })
+}
+
+/// The refusal for a local-admin socket whose session is gone or unreadable; `None` while it exists.
+fn local_admin_session_refusal(
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    session_key: &str,
+) -> Option<(serde_json::Value, &'static str)> {
+    match backend.get_session_agent_alias(session_key) {
+        Ok(Some(_)) => None,
+        Ok(None) if backend.session_exists(session_key) => None,
+        Ok(None) => Some((session_not_found_frame(session_key), "session not found")),
+        Err(_) => Some((restore_unavailable_frame(), "session restore unavailable")),
+    }
+}
+
+/// Bare session id and stored agent alias of the session a local admin asked for, or the refusal frame.
+fn local_admin_target(
+    state: &AppState,
+    requested: &str,
+) -> Result<(String, String), (serde_json::Value, &'static str)> {
+    let session_id = requested
+        .strip_prefix(GW_SESSION_PREFIX)
+        .unwrap_or(requested)
+        .to_string();
+    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    let not_found = || (session_not_found_frame(&session_key), "session not found");
+    let Some(backend) = state.session_backend.as_deref() else {
+        return Err(not_found());
+    };
+    if session_id.is_empty() {
+        return Err(not_found());
+    }
+    let stored = match backend.get_session_agent_alias(&session_key) {
+        Ok(stored) => stored,
+        Err(_) => return Err((restore_unavailable_frame(), "session restore unavailable")),
+    };
+    let Some(alias) = stored else {
+        if backend.session_exists(&session_key) {
+            return Err((
+                serde_json::json!({
+                    "type": "error",
+                    "code": "SESSION_AGENT_UNKNOWN",
+                    "message": format!("session {session_key} has no stored agent"),
+                }),
+                "session agent unknown",
+            ));
+        }
+        return Err(not_found());
+    };
+    if state.config.read().agent(&alias).is_none() {
+        return Err((
+            serde_json::json!({
+                "type": "error",
+                "code": "SESSION_AGENT_UNKNOWN",
+                "message": format!("session {session_key} belongs to agent `{alias}`, which is not configured"),
+            }),
+            "session agent unknown",
+        ));
+    }
+    Ok((session_id, alias))
+}
+
+/// Local-admin `/ws/chat`: refuse an unknown session, else run as a resumed socket of its stored agent.
+async fn handle_local_admin_socket(socket: WebSocket, state: AppState, requested: String) {
+    match local_admin_target(&state, &requested) {
+        Ok((session_id, agent_alias)) => {
+            let caller = SocketCaller {
+                approval_subject: None,
+                session: None,
+                local_admin: true,
+            };
+            handle_socket(
+                socket,
+                state,
+                agent_alias,
+                Some(session_id),
+                None,
+                None,
+                caller,
+                false,
+            )
+            .await;
+        }
+        Err((frame, reason)) => {
+            let (mut sender, mut receiver) = socket.split();
+            if sender
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_ok()
+            {
+                close_with(&mut sender, &mut receiver, WS_CLOSE_NORMAL, reason).await;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -613,6 +753,7 @@ async fn handle_socket(
     let SocketCaller {
         approval_subject: auth_subject,
         session: mut session_watch,
+        local_admin,
     } = caller;
     let (mut sender, mut receiver) = socket.split();
     // An upgraded socket outlives the listener it arrived on, so a reload or
@@ -702,6 +843,16 @@ async fn handle_socket(
         // Refuse before touching the row (naming, stamping) so a refused
         // connect cannot mutate a session it does not own.
         let existing_meta = backend.get_session_metadata(&session_key);
+        if local_admin {
+            if let Some((frame, reason)) =
+                local_admin_session_refusal(backend.as_ref(), &session_key)
+            {
+                let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                close_with(&mut sender, &mut receiver, WS_CLOSE_NORMAL, reason).await;
+                return;
+            }
+            resumed = true;
+        }
         let existing_alias = existing_meta
             .as_ref()
             .and_then(|m| m.agent_alias.as_deref());
@@ -847,13 +998,23 @@ async fn handle_socket(
     let turn_generation = state.agent_lifecycle.alias_generation(&agent_alias);
     let config = state.config.read().clone();
     if let Some(ref backend) = state.session_backend {
+        if local_admin
+            && let Some((frame, reason)) =
+                local_admin_session_refusal(backend.as_ref(), &session_key)
+        {
+            let _ = sender.send(Message::Text(frame.to_string().into())).await;
+            close_with(&mut sender, &mut receiver, WS_CLOSE_NORMAL, reason).await;
+            return;
+        }
         if let Some(ref name) = session_name
             && !name.is_empty()
         {
             let _ = backend.set_session_name(&session_key, name);
         }
         // Stamp attribution only while the same alias generation is admitted.
-        let _ = backend.set_session_agent_alias(&session_key, &agent_alias);
+        if !local_admin {
+            let _ = backend.set_session_agent_alias(&session_key, &agent_alias);
+        }
 
         // Bump last_activity on resume so a just-resumed thread is never
         // near the TTL cutoff — connect re-stamps name/alias/principal but
@@ -1148,6 +1309,7 @@ async fn handle_socket(
                     &mut steering_rx,
                     &mut client_gone,
                     &mut session_watch,
+                    local_admin,
                 )
                 .await;
             }
@@ -1360,6 +1522,7 @@ async fn handle_socket(
                         &mut steering_rx,
                         &mut client_gone,
                         &mut session_watch,
+                        local_admin,
                     )
                     .await;
                 }
@@ -2558,11 +2721,22 @@ async fn process_chat_message(
     client_gone: &mut bool,
     // The dashboard session that opened the socket, if one did.
     session: &mut Option<crate::dashboard_session::SessionWatch>,
+    // The socket is a local admin's: resume-only, and its alert turns carry their files.
+    local_admin: bool,
 ) -> Option<String> {
     use futures_util::StreamExt as _;
     use zeroclaw_runtime::agent::TurnEvent;
 
     let signed_in = session.is_some();
+
+    // A local admin never runs a turn that would recreate a deleted session.
+    if local_admin
+        && let Some(ref backend) = state.session_backend
+        && let Some((frame, _)) = local_admin_session_refusal(backend.as_ref(), session_key)
+    {
+        send_turn_frame(sender, client_gone, Message::Text(frame.to_string().into())).await;
+        return None;
+    }
 
     // The caller holds the session permit, which every gateway transcript
     // writer takes. A socket that connected while a detached turn was still
@@ -3146,6 +3320,17 @@ async fn process_chat_message(
 
     match result {
         Ok(mut outcome) => {
+            let alerted = if local_admin && crate::render_alert::is_alert(content) {
+                let roots = crate::render_alert::delivery_roots(
+                    &state.config.read(),
+                    &turn_alias,
+                    session_key,
+                );
+                crate::render_alert::alerted_files(content, &roots)
+            } else {
+                crate::render_alert::AlertFiles::default()
+            };
+            let protected: Vec<String> = alerted.files.iter().map(|f| f.path.clone()).collect();
             // The receipts, not the model, decide which render files this reply
             // attaches — before it is persisted and before `done` carries it.
             crate::render_delivery::reconcile(
@@ -3153,8 +3338,26 @@ async fn process_chat_message(
                 turn_started_unix,
                 &mut outcome.response,
                 &mut outcome.new_messages,
+                &protected,
             )
             .await;
+            let added = crate::render_alert::ensure_markers(
+                &alerted.files,
+                &mut outcome.response,
+                &mut outcome.new_messages,
+            );
+            if !added.is_empty() || !alerted.refused.is_empty() {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "session_key": session_key,
+                            "added": added,
+                            "refused": alerted.refused,
+                        })),
+                    "render alert markers ensured"
+                );
+            }
             if let Some(ref backend) = state.session_backend {
                 let appended = persist_turn(
                     backend.as_ref(),
@@ -4106,6 +4309,8 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         servers: Vec<tokio::task::JoinHandle<()>>,
         /// Present when the gateway serves dashboard sign-in.
         signed_in: Option<SignedInParts>,
+        /// This run's admin token, when the gateway requires pairing and serves connect info.
+        admin_token: Option<String>,
         _tmp: tempfile::TempDir,
     }
 
@@ -4140,6 +4345,19 @@ data: {{\"type\":\"message_stop\"}}\n\n"
 
         async fn spawn_with(
             sign_in: Option<&str>,
+            adjust: impl FnOnce(&mut zeroclaw_config::schema::Config),
+        ) -> Self {
+            Self::spawn_inner(sign_in, false, adjust).await
+        }
+
+        /// A gateway that requires pairing, serves the peer address and has an admin token.
+        async fn spawn_local_admin() -> Self {
+            Self::spawn_inner(None, true, |_| {}).await
+        }
+
+        async fn spawn_inner(
+            sign_in: Option<&str>,
+            local_admin: bool,
             adjust: impl FnOnce(&mut zeroclaw_config::schema::Config),
         ) -> Self {
             let (request_seen_tx, request_seen) =
@@ -4243,10 +4461,24 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             let backend = zeroclaw_infra::make_session_backend(&workspace, "sqlite")
                 .expect("sqlite session backend");
             if sign_in.is_none() {
-                let state = AppState {
+                let mut state = AppState {
                     session_backend: Some(backend.clone()),
                     ..crate::api::tests::test_state(config)
                 };
+                let mut admin_token = None;
+                if local_admin {
+                    state.pairing = Arc::new(zeroclaw_config::pairing::PairingGuard::new(
+                        true,
+                        &[],
+                        zeroclaw_config::pairing::PairingCodePolicy::default(),
+                    ));
+                    admin_token = Some(
+                        state
+                            .pairing
+                            .rotate_admin_token(tmp.path())
+                            .expect("admin token"),
+                    );
+                }
                 let gateway_app = Router::new()
                     .route("/ws/chat", get(handle_ws_chat))
                     .with_state(state.clone());
@@ -4255,9 +4487,18 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     .expect("bind local WebSocket gateway");
                 let gateway_addr = gateway_listener.local_addr().expect("gateway address");
                 let gateway_server = zeroclaw_spawn::spawn!(async move {
-                    axum::serve(gateway_listener, gateway_app)
+                    if local_admin {
+                        axum::serve(
+                            gateway_listener,
+                            gateway_app.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
                         .await
                         .expect("local WebSocket gateway serves");
+                    } else {
+                        axum::serve(gateway_listener, gateway_app)
+                            .await
+                            .expect("local WebSocket gateway serves");
+                    }
                 });
                 return Self {
                     state,
@@ -4268,6 +4509,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     scripted_tails: Arc::clone(&scripted_tails),
                     servers: vec![mock_server, gateway_server],
                     signed_in: None,
+                    admin_token,
                     _tmp: tmp,
                 };
             }
@@ -4324,6 +4566,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     rpc_auth,
                     config,
                 }),
+                admin_token: None,
                 _tmp: tmp,
             }
         }
@@ -8693,5 +8936,514 @@ data: {\"type\":\"message_stop\"}\n\n",
             v.get("model_context_window").is_none(),
             "model_context_window is additive and omitted when unset"
         );
+    }
+
+    // ── Local-admin sockets and render alerts ──
+
+    const ALERT_HEAD: &str = "[comfy-gen] finished: 2 render(s) (alert cgn-1796422712-4f2a9c). Automatic message from the render watcher, not typed by the user. Reply now; do not poll; do not start a render unless the user's last message asked for one.";
+
+    fn seed_session(
+        backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+        session_key: &str,
+        agent_alias: &str,
+    ) {
+        backend
+            .append(
+                session_key,
+                &zeroclaw_providers::ChatMessage::user("render the beach clip"),
+            )
+            .expect("seed user row");
+        backend
+            .append(
+                session_key,
+                &zeroclaw_providers::ChatMessage::assistant("Queued, it is rendering."),
+            )
+            .expect("seed assistant row");
+        backend
+            .set_session_agent_alias(session_key, agent_alias)
+            .expect("seed agent alias");
+    }
+
+    async fn connect_with_admin_token(
+        addr: SocketAddr,
+        query: &str,
+        token: &str,
+    ) -> Result<WsClient, tokio_tungstenite::tungstenite::Error> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // This URL connects only to the test's loopback listener.
+        let mut request = format!("ws://{addr}/ws/chat?{query}") // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            .into_client_request()
+            .expect("client request");
+        if !token.is_empty() {
+            request.headers_mut().insert(
+                crate::GATEWAY_ADMIN_TOKEN_HEADER,
+                token.parse().expect("header value"),
+            );
+        }
+        connect_async(request).await.map(|(client, _)| client)
+    }
+
+    fn assert_unauthorized(result: Result<WsClient, tokio_tungstenite::tungstenite::Error>) {
+        match result {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+            }
+            Err(other) => panic!("expected a 401 upgrade refusal, got {other}"),
+            Ok(_) => panic!("expected a 401 upgrade refusal, the upgrade succeeded"),
+        }
+    }
+
+    /// An Anthropic-shaped text reply of `text`, closing the parked head's block.
+    fn text_stream_tail(text: &str) -> String {
+        let delta = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": text},
+        });
+        format!(
+            "event: content_block_delta\n\
+data: {delta}\n\n\
+event: content_block_stop\n\
+data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+event: message_delta\n\
+data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n\
+event: message_stop\n\
+data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    }
+
+    /// Wait for `done`, failing on any error frame first.
+    async fn next_done(client: &mut WsClient) -> serde_json::Value {
+        loop {
+            let frame = next_text_frame(client).await;
+            match frame["type"].as_str() {
+                Some("done") => break frame,
+                Some("error") => panic!("turn failed: {frame}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn last_assistant_row(fixture: &ParkedTurnFixture, session_key: &str) -> String {
+        fixture
+            .backend
+            .load(session_key)
+            .into_iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("an assistant row")
+            .content
+    }
+
+    #[test]
+    fn a_local_admin_socket_resumes_an_existing_session_as_its_stored_agent() {
+        run_ws_regression(
+            "ws-local-admin-resume",
+            a_local_admin_socket_resumes_an_existing_session_as_its_stored_agent_inner,
+        );
+    }
+
+    async fn a_local_admin_socket_resumes_an_existing_session_as_its_stored_agent_inner() {
+        let mut fixture = ParkedTurnFixture::spawn_local_admin().await;
+        let token = fixture.admin_token.clone().expect("admin token");
+        let session_id = "4a1e0c55-7d0e-4a8b-9d38-000000000001";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        seed_session(fixture.backend.as_ref(), &session_key, "web");
+
+        // The full stored key, no `agent=`, no paired token.
+        let mut client = connect_with_admin_token(
+            fixture.gateway_addr,
+            &format!("session_id={session_key}"),
+            &token,
+        )
+        .await
+        .expect("local admin upgrade");
+        let start = next_text_frame(&mut client).await;
+        assert_eq!(start["type"], "session_start");
+        assert_eq!(start["session_id"], session_id);
+        assert_eq!(start["resumed"], true);
+        assert_eq!(start["message_count"], 2);
+
+        let request = fixture
+            .start_parked_turn(&mut client, "how did it come out?")
+            .await;
+        let history = provider_messages(&request);
+        assert!(
+            history
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Queued, it is rendering."),
+            "the turn runs on the stored transcript: {history:?}"
+        );
+        fixture.release_next();
+        let done = next_done(&mut client).await;
+        assert_eq!(done["full_response"], PARKED_TURN_RESPONSE);
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        drop(client);
+
+        let meta = fixture
+            .backend
+            .get_session_metadata(&session_key)
+            .expect("session metadata");
+        assert_eq!(meta.agent_alias.as_deref(), Some("web"));
+        assert_eq!(
+            meta.origin_principal, None,
+            "a local admin stamps no principal"
+        );
+        assert_eq!(fixture.backend.load(&session_key).len(), 4);
+
+        // The bare id resolves to the same session.
+        let mut client = connect_with_admin_token(
+            fixture.gateway_addr,
+            &format!("session_id={session_id}"),
+            &token,
+        )
+        .await
+        .expect("local admin upgrade with a bare id");
+        let start = next_text_frame(&mut client).await;
+        assert_eq!(start["type"], "session_start");
+        assert_eq!(start["session_id"], session_id);
+        assert_eq!(start["resumed"], true);
+        assert_eq!(start["message_count"], 4);
+        drop(client);
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn the_admin_header_counts_only_from_loopback_with_this_runs_token() {
+        run_ws_regression(
+            "ws-local-admin-gate",
+            the_admin_header_counts_only_from_loopback_with_this_runs_token_inner,
+        );
+    }
+
+    async fn the_admin_header_counts_only_from_loopback_with_this_runs_token_inner() {
+        let fixture = ParkedTurnFixture::spawn_local_admin().await;
+        let token = fixture.admin_token.clone().expect("admin token");
+        let session_key = format!("{GW_SESSION_PREFIX}gate-check");
+        seed_session(fixture.backend.as_ref(), &session_key, "web");
+        let query = format!("session_id={session_key}");
+
+        // Loopback with a wrong token, or none: the normal paired-token auth refuses.
+        assert_unauthorized(
+            connect_with_admin_token(fixture.gateway_addr, &query, "zc_not_this_runs").await,
+        );
+        assert_unauthorized(connect_with_admin_token(fixture.gateway_addr, &query, "").await);
+        assert_unauthorized(
+            connect_with_admin_token(fixture.gateway_addr, &format!("{query}&agent=web"), "").await,
+        );
+
+        // A remote peer with the right token: the normal auth path refuses too.
+        let remote_app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(fixture.state.clone())
+            .layer(axum::Extension(ConnectInfo(SocketAddr::from((
+                [203, 0, 113, 7],
+                40_000,
+            )))));
+        let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind remote-peer gateway");
+        let remote_addr = remote_listener.local_addr().expect("remote-peer address");
+        let remote_server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(remote_listener, remote_app)
+                .await
+                .expect("remote-peer gateway serves");
+        });
+        assert_unauthorized(connect_with_admin_token(remote_addr, &query, &token).await);
+        assert_unauthorized(
+            connect_with_admin_token(remote_addr, &format!("{query}&agent=web"), &token).await,
+        );
+        remote_server.abort();
+
+        let meta = fixture
+            .backend
+            .get_session_metadata(&session_key)
+            .expect("session metadata");
+        assert_eq!(meta.agent_alias.as_deref(), Some("web"));
+        assert_eq!(fixture.backend.load(&session_key).len(), 2);
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn a_local_admin_socket_never_creates_or_stamps_a_missing_session() {
+        run_ws_regression(
+            "ws-local-admin-missing",
+            a_local_admin_socket_never_creates_or_stamps_a_missing_session_inner,
+        );
+    }
+
+    async fn a_local_admin_socket_never_creates_or_stamps_a_missing_session_inner() {
+        let mut fixture = ParkedTurnFixture::spawn_local_admin().await;
+        let token = fixture.admin_token.clone().expect("admin token");
+        let mut events = fixture.state.event_tx.subscribe();
+
+        // Unknown session, by full key and by bare id.
+        for requested in ["gw_0d5c1f3e-gone", "0d5c1f3e-gone"] {
+            let mut client = connect_with_admin_token(
+                fixture.gateway_addr,
+                &format!("session_id={requested}"),
+                &token,
+            )
+            .await
+            .expect("the refusal is a WebSocket frame");
+            let frame = next_text_frame(&mut client).await;
+            assert_eq!(frame["type"], "error");
+            assert_eq!(frame["code"], "SESSION_NOT_FOUND");
+            let (code, _) = next_close_frame(&mut client).await;
+            assert_eq!(code, WS_CLOSE_NORMAL);
+        }
+        // No session id at all.
+        let mut client = connect_with_admin_token(fixture.gateway_addr, "", &token)
+            .await
+            .expect("the refusal is a WebSocket frame");
+        assert_eq!(
+            next_text_frame(&mut client).await["code"],
+            "SESSION_NOT_FOUND"
+        );
+        assert!(
+            fixture
+                .backend
+                .get_session_metadata("gw_0d5c1f3e-gone")
+                .is_none()
+        );
+        assert!(fixture.backend.list_sessions().is_empty());
+
+        // A session whose stored agent is not configured.
+        let ghost_key = format!("{GW_SESSION_PREFIX}ghost-owned");
+        seed_session(fixture.backend.as_ref(), &ghost_key, "ghost");
+        let mut client = connect_with_admin_token(
+            fixture.gateway_addr,
+            &format!("session_id={ghost_key}"),
+            &token,
+        )
+        .await
+        .expect("the refusal is a WebSocket frame");
+        assert_eq!(
+            next_text_frame(&mut client).await["code"],
+            "SESSION_AGENT_UNKNOWN"
+        );
+        assert_eq!(
+            fixture
+                .backend
+                .get_session_metadata(&ghost_key)
+                .and_then(|m| m.agent_alias),
+            Some("ghost".to_string())
+        );
+
+        // Deleted after the socket opened: the message is refused and starts no turn.
+        let session_key = format!("{GW_SESSION_PREFIX}deleted-after-connect");
+        seed_session(fixture.backend.as_ref(), &session_key, "web");
+        let mut client = connect_with_admin_token(
+            fixture.gateway_addr,
+            &format!("session_id={session_key}"),
+            &token,
+        )
+        .await
+        .expect("local admin upgrade");
+        assert_eq!(next_text_frame(&mut client).await["type"], "session_start");
+        assert!(
+            fixture
+                .backend
+                .delete_session(&session_key)
+                .expect("delete session")
+        );
+        send_chat(&mut client, ALERT_HEAD).await;
+        let frame = next_text_frame(&mut client).await;
+        assert_eq!(frame["code"], "SESSION_NOT_FOUND", "{frame}");
+
+        // Deleted between two turns: the second message is refused and starts no turn.
+        let session_key = format!("{GW_SESSION_PREFIX}deleted-between-turns");
+        seed_session(fixture.backend.as_ref(), &session_key, "web");
+        let mut client = connect_with_admin_token(
+            fixture.gateway_addr,
+            &format!("session_id={session_key}"),
+            &token,
+        )
+        .await
+        .expect("local admin upgrade");
+        assert_eq!(next_text_frame(&mut client).await["type"], "session_start");
+        fixture.start_parked_turn(&mut client, "first").await;
+        fixture.release_next();
+        next_done(&mut client).await;
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        assert!(
+            fixture
+                .backend
+                .delete_session(&session_key)
+                .expect("delete session")
+        );
+        send_chat(&mut client, ALERT_HEAD).await;
+        let frame = next_text_frame(&mut client).await;
+        assert_eq!(frame["code"], "SESSION_NOT_FOUND", "{frame}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            fixture.request_seen.try_recv().is_err(),
+            "no provider request for a refused message"
+        );
+
+        for key in [
+            "gw_0d5c1f3e-gone",
+            "gw_deleted-after-connect",
+            "gw_deleted-between-turns",
+        ] {
+            assert!(
+                fixture.backend.get_session_metadata(key).is_none(),
+                "{key} was recreated"
+            );
+            assert!(fixture.backend.load(key).is_empty(), "{key} gained rows");
+        }
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !(event["source"] == "sessions" && event["type"] == "session_created"),
+                "a local admin socket announced a new session: {event}"
+            );
+            assert!(
+                event["session_key"] != "gw_0d5c1f3e-gone",
+                "a refused socket emitted an event: {event}"
+            );
+        }
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn an_alert_turn_on_a_local_admin_socket_carries_every_alerted_file() {
+        run_ws_regression(
+            "ws-local-admin-alert",
+            an_alert_turn_on_a_local_admin_socket_carries_every_alerted_file_inner,
+        );
+    }
+
+    async fn an_alert_turn_on_a_local_admin_socket_carries_every_alerted_file_inner() {
+        let mut fixture = ParkedTurnFixture::spawn_local_admin().await;
+        let token = fixture.admin_token.clone().expect("admin token");
+        let session_key = format!("{GW_SESSION_PREFIX}alerted");
+        seed_session(fixture.backend.as_ref(), &session_key, "web");
+
+        let roots =
+            crate::render_alert::delivery_roots(&fixture.state.config.read(), "web", &session_key);
+        for root in &roots {
+            std::fs::create_dir_all(root.join("renders")).expect("delivery root");
+        }
+        let workspace = roots[0].canonicalize().expect("workspace");
+        let outputs = roots[1].canonicalize().expect("job outputs");
+        let clip = workspace.join("renders/cg_beach.mp4");
+        let still = outputs.join("cg-1-0.png");
+        std::fs::write(&clip, b"mp4").expect("clip");
+        std::fs::write(&still, b"png").expect("still");
+        let elsewhere = tempfile::tempdir().expect("outside dir");
+        let stranger = elsewhere
+            .path()
+            .canonicalize()
+            .expect("outside")
+            .join("cg_other.png");
+        std::fs::write(&stranger, b"png").expect("outside file");
+        let escape = workspace.join("renders/escape.png");
+        std::os::unix::fs::symlink(&stranger, &escape).expect("symlink");
+        let missing = workspace.join("renders/never.mp4");
+        let (clip, still, stranger, escape, missing) = (
+            clip.display().to_string(),
+            still.display().to_string(),
+            stranger.display().to_string(),
+            escape.display().to_string(),
+            missing.display().to_string(),
+        );
+        let alert = format!(
+            "{ALERT_HEAD}\n\n\
+job cg-video-beach-1 | label beach | video | completed 22:18 UTC (submitted 22:08, 9m21s)\n\
+review: OK\n\
+file: {stranger}\n\
+file: {clip}\n\n\
+job cg-1 | label still | image | completed 22:19 UTC (submitted 22:17, 2m03s)\n\
+file: {escape}\n\
+file: {missing}\n\
+file: {still}"
+        );
+
+        let mut client = connect_with_admin_token(
+            fixture.gateway_addr,
+            &format!("session_id={session_key}"),
+            &token,
+        )
+        .await
+        .expect("local admin upgrade");
+        assert_eq!(next_text_frame(&mut client).await["type"], "session_start");
+
+        // The model already wrote the clip's marker: only the still is added, at the top.
+        let reply = format!("The beach clip is done.\n[VIDEO:{clip}]\nThe still came out clean.");
+        fixture
+            .scripted_tails
+            .lock()
+            .insert(1, text_stream_tail(&reply));
+        fixture.start_parked_turn(&mut client, &alert).await;
+        fixture.release_next();
+        let done = next_done(&mut client).await;
+        let expected = format!("[IMAGE:{still}]\n\n{reply}");
+        assert_eq!(done["full_response"], expected);
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        assert_eq!(last_assistant_row(&fixture, &session_key), expected);
+
+        // The model wrote no marker: both go on top, in alert order.
+        fixture.start_parked_turn(&mut client, &alert).await;
+        fixture.release_next();
+        let done = next_done(&mut client).await;
+        let expected = format!("[VIDEO:{clip}]\n[IMAGE:{still}]\n\n{PARKED_TURN_RESPONSE}");
+        assert_eq!(done["full_response"], expected);
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        let stored = last_assistant_row(&fixture, &session_key);
+        assert_eq!(stored, expected);
+        for refused in [&stranger, &escape, &missing] {
+            assert!(
+                !stored.contains(refused.as_str()),
+                "{refused} reached the reply"
+            );
+        }
+
+        // The same file lines without the alert header: nothing is added.
+        let plain = alert.replacen("[comfy-gen] finished:", "fyi:", 1);
+        fixture.start_parked_turn(&mut client, &plain).await;
+        fixture.release_next();
+        let done = next_done(&mut client).await;
+        assert_eq!(done["full_response"], PARKED_TURN_RESPONSE);
+        drop(client);
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn an_alert_sent_on_a_normal_socket_gets_no_markers() {
+        run_ws_regression(
+            "ws-normal-alert-text",
+            an_alert_sent_on_a_normal_socket_gets_no_markers_inner,
+        );
+    }
+
+    async fn an_alert_sent_on_a_normal_socket_gets_no_markers_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "typed-alert";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let roots =
+            crate::render_alert::delivery_roots(&fixture.state.config.read(), "web", &session_key);
+        std::fs::create_dir_all(roots[0].join("renders")).expect("workspace renders");
+        let clip = roots[0]
+            .canonicalize()
+            .expect("workspace")
+            .join("renders/cg_beach.mp4");
+        std::fs::write(&clip, b"mp4").expect("clip");
+        let alert = format!(
+            "{ALERT_HEAD}\n\njob cg-video-beach-1 | label beach | video | completed 22:18 UTC (submitted 22:08, 9m21s)\nfile: {}",
+            clip.display()
+        );
+
+        let (mut client, _) = fixture.connect(session_id).await;
+        fixture.start_parked_turn(&mut client, &alert).await;
+        fixture.release_next();
+        let done = next_done(&mut client).await;
+        assert_eq!(done["full_response"], PARKED_TURN_RESPONSE);
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        assert_eq!(
+            last_assistant_row(&fixture, &session_key),
+            PARKED_TURN_RESPONSE
+        );
+        drop(client);
+        fixture.shutdown();
     }
 }

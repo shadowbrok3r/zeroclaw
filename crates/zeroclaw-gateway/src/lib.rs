@@ -51,6 +51,7 @@ pub mod openapi;
 mod plugin_webhook;
 pub mod principal_gate;
 mod relay_ingress;
+mod render_alert;
 mod render_delivery;
 pub mod security_headers;
 pub(crate) mod session_events;

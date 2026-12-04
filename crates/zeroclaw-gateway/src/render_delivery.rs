@@ -203,21 +203,28 @@ fn is_servable_file(path: &str) -> bool {
 
 /// Rewrite one reply. `authoritative` are the verified render files of this turn,
 /// in order; when it is non-empty the model's own image markers are discarded
-/// wholesale, otherwise only the ones that could never be served are.
-pub(crate) fn rewrite(text: &str, authoritative: &[String]) -> Rewrite {
-    rewrite_with(text, authoritative, true)
+/// wholesale, otherwise only the ones that could never be served are. A marker
+/// whose payload is in `protected` is always kept.
+pub(crate) fn rewrite(text: &str, authoritative: &[String], protected: &[String]) -> Rewrite {
+    rewrite_with(text, authoritative, protected, true)
 }
 
 /// `prepend` false applies the same distrust but adds nothing: for an assistant
 /// message that is not the turn's final one, so a backfill shows each render once.
-fn rewrite_with(text: &str, authoritative: &[String], prepend: bool) -> Rewrite {
+fn rewrite_with(
+    text: &str,
+    authoritative: &[String],
+    protected: &[String],
+    prepend: bool,
+) -> Rewrite {
     let distrust_model = !authoritative.is_empty();
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     let mut body = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (start, end, payload) in image_markers(text) {
-        let keep = !distrust_model && is_servable_file(payload);
+        let keep = protected.iter().any(|p| p == payload)
+            || (!distrust_model && is_servable_file(payload));
         if keep {
             kept.push(payload.to_string());
             continue;
@@ -297,12 +304,13 @@ pub(crate) fn needs_reconcile(response: &str, new_messages: &[ConversationMessag
 /// Rewrite the turn's reply and its persisted assistant message(s) in place.
 /// `turn_started_unix` windows the receipt lookup to renders begun this turn.
 /// A lookup failure degrades to "drop what could never be served" and is logged;
-/// it never fails the turn.
+/// it never fails the turn. Markers for the `protected` paths are never dropped.
 pub(crate) async fn reconcile(
     session_key: &str,
     turn_started_unix: u64,
     response: &mut String,
     new_messages: &mut [ConversationMessage],
+    protected: &[String],
 ) {
     if !session_jobs::enabled() || !needs_reconcile(response, new_messages) {
         return;
@@ -339,7 +347,7 @@ pub(crate) async fn reconcile(
         .collect();
     let selection = select(&renders, &payloads);
     let authoritative = selection.paths.clone();
-    let mut result = rewrite(response, &authoritative);
+    let mut result = rewrite(response, &authoritative, protected);
     if selection.omitted > 0 {
         result.text = format!(
             "{}\n\n{}",
@@ -364,7 +372,7 @@ pub(crate) async fn reconcile(
             continue;
         }
         let is_last = Some(index) == last_assistant;
-        let mut r = rewrite_with(&chat.content, &authoritative, is_last);
+        let mut r = rewrite_with(&chat.content, &authoritative, protected, is_last);
         if is_last && selection.omitted > 0 {
             // `added` is non-empty here (the newest renders were prepended), so the row is rewritten.
             r.text = format!(
@@ -412,7 +420,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let real = temp_png(tmp.path(), "cg-job-0.png");
         let reply = "[IMAGE:/home/x/.zeroclaw/agents/comfy/workspace/renders/output/cg_078d349a.png]\n\nThere's your taste.";
-        let r = rewrite(reply, std::slice::from_ref(&real));
+        let r = rewrite(reply, std::slice::from_ref(&real), &[]);
         assert_eq!(r.text, format!("[IMAGE:{real}]\n\nThere's your taste."));
         assert_eq!(r.added, vec![real]);
         assert_eq!(
@@ -430,6 +438,7 @@ mod tests {
         let r = rewrite(
             &format!("[IMAGE:{stale}]\nLook at her."),
             std::slice::from_ref(&fresh),
+            &[],
         );
         assert_eq!(r.text, format!("[IMAGE:{fresh}]\n\nLook at her."));
         assert_eq!(r.dropped, vec![stale]);
@@ -440,7 +449,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let a = temp_png(tmp.path(), "a.png");
         let b = temp_png(tmp.path(), "b.png");
-        let r = rewrite("Three variants.", &[a.clone(), b.clone(), a.clone()]);
+        let r = rewrite("Three variants.", &[a.clone(), b.clone(), a.clone()], &[]);
         assert_eq!(
             r.text,
             format!("[IMAGE:{a}]\n[IMAGE:{b}]\n\nThree variants.")
@@ -456,7 +465,7 @@ mod tests {
         let reply = format!(
             "[IMAGE:{real}]\n[IMAGE:{missing}]\n[image:relative/x.png]\n\nEarlier render, as asked."
         );
-        let r = rewrite(&reply, &[]);
+        let r = rewrite(&reply, &[], &[]);
         assert_eq!(
             r.text,
             format!("[IMAGE:{real}]\n\nEarlier render, as asked.")
@@ -468,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_reply_with_nothing_to_change_is_returned_verbatim() {
-        let r = rewrite("Just words.\n\nTwo paragraphs.", &[]);
+        let r = rewrite("Just words.\n\nTwo paragraphs.", &[], &[]);
         assert_eq!(r.text, "Just words.\n\nTwo paragraphs.");
         assert_eq!(
             r,
@@ -478,13 +487,13 @@ mod tests {
             }
         );
         // Video markers are not this module's business.
-        let r = rewrite("[VIDEO:/nowhere/clip.mp4]\nDone.", &[]);
+        let r = rewrite("[VIDEO:/nowhere/clip.mp4]\nDone.", &[], &[]);
         assert_eq!(r.text, "[VIDEO:/nowhere/clip.mp4]\nDone.");
     }
 
     #[test]
     fn a_marker_inside_a_sentence_is_removed_without_eating_the_sentence() {
-        let r = rewrite("Saved it as [IMAGE:/nope/x.png] for you.", &[]);
+        let r = rewrite("Saved it as [IMAGE:/nope/x.png] for you.", &[], &[]);
         assert_eq!(r.text, "Saved it as  for you.");
         assert_eq!(r.dropped, vec!["/nope/x.png"]);
     }
@@ -495,11 +504,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let real = temp_png(tmp.path(), "r.png");
         let reply = "No `[IMAGE:…]` marker was emitted this turn, and [IMAGE:<path>] is the shape. [IMAGE:] too.";
-        let r = rewrite(reply, std::slice::from_ref(&real));
+        let r = rewrite(reply, std::slice::from_ref(&real), &[]);
         assert_eq!(r.text, format!("[IMAGE:{real}]\n\n{reply}"));
         assert!(r.dropped.is_empty());
         // A bare file name or a relative path is still a (bad) reference, not prose.
-        let r = rewrite("[IMAGE:cg_x.png] and [image:renders/cg_y.jpeg]", &[]);
+        let r = rewrite("[IMAGE:cg_x.png] and [image:renders/cg_y.jpeg]", &[], &[]);
         assert_eq!(r.dropped, vec!["cg_x.png", "renders/cg_y.jpeg"]);
     }
 
@@ -587,6 +596,7 @@ mod tests {
         let r = rewrite(
             "[IMAGE:cg_beach_frame1ac]\n\nThat's frame 1.",
             std::slice::from_ref(&real),
+            &[],
         );
         assert_eq!(r.text, format!("[IMAGE:{real}]\n\nThat's frame 1."));
     }
@@ -642,7 +652,8 @@ mod tests {
             if chat.role != "assistant" {
                 continue;
             }
-            chat.content = rewrite_with(&chat.content, &authoritative, Some(index) == last).text;
+            chat.content =
+                rewrite_with(&chat.content, &authoritative, &[], Some(index) == last).text;
         }
         let text = |i: usize| match &messages[i] {
             ConversationMessage::Chat(c) => c.content.clone(),
@@ -650,5 +661,25 @@ mod tests {
         };
         assert_eq!(text(0), "First pass.");
         assert_eq!(text(2), format!("[IMAGE:{fresh}]\n\nSecond pass."));
+    }
+
+    #[test]
+    fn a_protected_marker_survives_a_turn_that_rendered_and_is_not_added_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alerted = temp_png(tmp.path(), "cg-alerted-0.png");
+        let fresh = temp_png(tmp.path(), "cg-fresh-0.png");
+        let reply = format!("[IMAGE:{alerted}]\n[IMAGE:/bogus/x.png]\nBoth.");
+        let protected = std::slice::from_ref(&alerted);
+        let r = rewrite(&reply, std::slice::from_ref(&fresh), protected);
+        assert_eq!(
+            r.text,
+            format!("[IMAGE:{fresh}]\n\n[IMAGE:{alerted}]\n\nBoth.")
+        );
+        assert_eq!(r.kept, vec![alerted.clone()]);
+        assert_eq!(r.dropped, vec!["/bogus/x.png".to_string()]);
+        // An alerted path that is also this turn's render is kept in place, not prepended again.
+        let r = rewrite(&reply, std::slice::from_ref(&alerted), protected);
+        assert_eq!(r.text.matches(alerted.as_str()).count(), 1);
+        assert!(r.added.is_empty());
     }
 }
