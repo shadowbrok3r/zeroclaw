@@ -698,6 +698,68 @@ and answers every call with the whole snapshot. Unset, every route answers 501.
 | `crates/zeroclaw-gateway/src/session_films.rs` (NEW) | `GET /api/sessions/{id}/films` runs `list`; `POST …/films/casting` runs `cast` (the helper draws in the background, so the 12 s `run_args` limit holds); `POST …/films/casting/{sheet}/pick` maps `{"index","verdict"}` through `pick_args()`; `POST …/films/orders` maps `{"woman","place","acts","notes"}` through `order_args()`; `POST …/films/orders/{order}/cancel`. Values go in as `--name=value` so phone text never becomes an option; ids must be the helper's shapes (`valid_id`). A helper's non-zero exit is a 400 carrying its stderr (the `Comfy job observer: ` prefix stripped); anything else from it is a 502. Tests: `a_keep_or_drop_is_one_fixed_helper_call`, `an_order_cannot_smuggle_options_or_run_long`, `ids_are_the_helpers_own_shapes`. |
 | `crates/zeroclaw-gateway/src/lib.rs` | `mod session_films;` and the five routes. |
 
+### Render-complete alerts: a local admin socket on `/ws/chat`, and alert turns that carry their files (gateway)
+
+The comfy agent queues a render, polls `comfy-gen video-status --wait 60`, and ends its turn
+when the render outlives it, so nobody was told when it finished. comfy-gen's notifier
+(`comfy-notify.service`, `zeroclaw-homelab`) now opens a socket on the originating `gw_`
+session once a render is final and sends one alert message, and the agent answers it with
+the result. Two gateway pieces make that possible.
+
+**Local admin socket.** `/ws/chat` accepts `X-ZeroClaw-Admin-Token` from a loopback peer, the
+gate `/admin/*` uses (`require_localhost` plus `require_gateway_admin_token`), so a same-host
+proxy or tunnel still needs the owner-only `gateway-admin.token`. Such a socket:
+
+- needs no paired token and no `?agent=`, and runs as the session's stored `agent_alias`;
+- takes `session_id` as the stored key `gw_<uuid>` or the bare `<uuid>`;
+- only resumes. Without a `session_metadata` row it gets
+  `{"type":"error","code":"SESSION_NOT_FOUND"}` and a normal close before anything is
+  written: no `set_session_agent_alias`, no name, no `session_created`. A stored agent that is
+  missing or no longer configured gets `SESSION_AGENT_UNKNOWN`, an unreadable store
+  `SESSION_RESTORE_UNAVAILABLE`. It checks again before stamping and before every turn (under
+  the session permit), so a session deleted while the socket is open is refused rather than
+  recreated by the `running` state write;
+- stamps no `origin_principal` and carries no approval subject. With
+  `gateway.scope_sessions_to_device = true` it is refused like any caller without a device
+  principal (`session_owned_by_other_device`); ubuntu-ai-amd runs with scoping off;
+- otherwise behaves as a resumed socket: `session_start` with `resumed: true`, `turn_resume`
+  and steering while a turn runs, and the same error codes.
+
+A wrong token, or the header from a non-loopback peer, is ignored and the request takes the
+normal auth path unchanged.
+
+**Alert turns carry their files.** A turn run by a local admin socket whose message's first
+line starts with `[comfy-gen] finished:` gets a marker for each `file: <path>` line:
+`[VIDEO:…]` for mp4/webm/mov/mkv, `[IMAGE:…]` for png/jpg/jpeg/webp/gif. A path counts only if
+it is absolute, already canonical (no symlink anywhere in it, no `.` or `..`, as
+`session_media::read_image` requires), an existing regular file, and under the agent workspace
+or the session's comfy-jobs outputs (`<CG_JOBS_DIR, else install root/comfy-jobs>/records/<sha256 of
+the session key>/outputs`, where `jobs::delivered` caches images). A marker the reply already
+has for that exact path is not repeated; missing ones go on top, one per line, in alert order,
+in both `done.full_response` and the turn's last assistant row (a turn without one gains one).
+`render_delivery::reconcile` keeps every marker for an alerted path, even on a turn that
+rendered. Refused paths are logged. The same text from any other socket gets none of this.
+
+Not built: idle sockets observing turns another socket runs. zc-codex sees an alert turn
+through its state poll and history refresh.
+
+| File | Why |
+|---|---|
+| `crates/zeroclaw-gateway/src/render_alert.rs` (NEW) | `is_alert`, `delivery_roots`, `alerted_files` (path checks), `ensure_markers`. Tests `only_the_first_line_marks_an_alert`, `delivery_roots_are_the_agent_workspace_and_the_sessions_job_outputs`, `alerted_files_keep_only_canonical_media_files_inside_the_roots`, `a_message_without_the_alert_header_names_no_files`, `missing_markers_go_on_top_in_alert_order_and_are_added_once`, `a_marker_the_model_already_wrote_is_not_duplicated`, `a_marker_of_the_wrong_kind_or_path_does_not_count`, `only_the_last_assistant_row_gains_markers_and_a_turn_without_one_gets_a_row`, `no_alerted_files_changes_nothing`. |
+| `crates/zeroclaw-gateway/src/ws.rs` | `handle_ws_chat` takes the peer address as `Option<Extension<ConnectInfo<SocketAddr>>>` and branches to `handle_local_admin_socket` before the dashboard and paired-token paths; `is_local_admin`, `with_chat_protocol` (shared protocol echo), `local_admin_target`, `session_not_found_frame`, `SocketCaller.local_admin`. `handle_socket` refuses a missing session at the resume guard and again before stamping, and skips `set_session_agent_alias` for a local admin. `process_chat_message` takes `local_admin`: it refuses a turn on a deleted session, and its `Ok` arm runs `alerted_files`, `reconcile(.., protected)`, then `ensure_markers` before persisting. Fixture `ParkedTurnFixture::spawn_local_admin`. Tests `a_local_admin_socket_resumes_an_existing_session_as_its_stored_agent`, `the_admin_header_counts_only_from_loopback_with_this_runs_token`, `a_local_admin_socket_never_creates_or_stamps_a_missing_session`, `an_alert_turn_on_a_local_admin_socket_carries_every_alerted_file`, `an_alert_sent_on_a_normal_socket_gets_no_markers`. |
+| `crates/zeroclaw-gateway/src/render_delivery.rs` | `rewrite`, `rewrite_with` and `reconcile` take `protected` paths whose markers are always kept. Test `a_protected_marker_survives_a_turn_that_rendered_and_is_not_added_twice`. |
+| `crates/zeroclaw-gateway/src/lib.rs` | `mod render_alert;` |
+
+Conflict note: keep `peer` optional in `handle_ws_chat`. A required `ConnectInfo` fails every
+upgrade on a router served without connect info, which the `ws.rs` test servers are. A new
+`set_session_*` call in `handle_socket`'s connect block must be skipped for `local_admin`: those
+writes upsert, so a local admin socket would recreate a deleted session with no compile error.
+A new `render_delivery::reconcile` call site must pass the alerted paths.
+
+Companion change in `zeroclaw-homelab/comfy-gen`: the notifier that writes the alert text and
+connects with the admin token, read fresh from `gateway-admin.token` on every attempt because
+the token rotates on every gateway start.
+
 ### Documentation
 
 | File | Why |
@@ -721,7 +783,7 @@ git switch main && git merge --ff-only upstream-merge/<tag>
 
 New-file additions never conflict: `crates/zeroclaw-gateway/src/session_events.rs`,
 `crates/zeroclaw-gateway/src/session_tool_context.rs`,
-`crates/zeroclaw-gateway/src/ws_hub.rs`,
+`crates/zeroclaw-gateway/src/ws_hub.rs`, `crates/zeroclaw-gateway/src/render_alert.rs`,
 `src/sessions_cli/`, `docs/book/src/architecture/session-lifecycle.md`,
 `web/src/components/ThreadsPanel.tsx`, and this file are fork-only paths.
 Conflicts concentrate in the shared files below.
@@ -729,7 +791,7 @@ Conflicts concentrate in the shared files below.
 | Hotspot | What ours adds | Resolution guidance |
 |---|---|---|
 | `crates/zeroclaw-config/src/schema.rs` | `gateway.scope_sessions_to_device` near the gateway section; doc-comment edits on both `session_ttl_hours` knobs | Keep both sides; upstream adds fields to the same structs frequently. Re-run schema-derived generators if the merge touches them. |
-| `crates/zeroclaw-gateway/src/ws.rs` | Principal stamping, adopt guard, and event emission around `handle_socket` connect/resume and the per-turn state writes | Keep both; ours wraps upstream's resume and state-transition points rather than replacing them. Re-check any upstream change to `set_session_agent_alias` call sites against the adopt guard. |
+| `crates/zeroclaw-gateway/src/ws.rs` | Principal stamping, adopt guard, and event emission around `handle_socket` connect/resume and the per-turn state writes; the local-admin branch at the top of `handle_ws_chat` and the `local_admin` guards in `handle_socket` and `process_chat_message` | Keep both; ours wraps upstream's resume and state-transition points rather than replacing them. Re-check any upstream change to `set_session_agent_alias` call sites against the adopt guard and the `local_admin` skip. |
 | `crates/zeroclaw-gateway/src/api.rs` | Shared session-id resolution helper plus event emission in the session handlers | Prefer ours inside `handle_api_session_*`; take upstream elsewhere in the file. If upstream rewrites a session handler, re-apply id resolution and event emission on top. |
 | `crates/zeroclaw-gateway/src/lib.rs` | Hourly TTL task replacing the one-shot startup sweep; `session_events` module wiring | Take upstream for unrelated router/daemon churn; keep our sweep task and module wiring. Watch for upstream edits to the old startup `cleanup_stale` block, which we removed. |
 | `crates/zeroclaw-channels/src/orchestrator/mod.rs` | Channel-family TTL sweep near the shared-store setup in `start_channels` | Keep both; ours is additive next to store construction. |
@@ -871,6 +933,13 @@ Re-check these after every upstream merge; they are easy to silently lose:
 - **Local admin needs the current admin token.** A merge that restores
   `AdminReloadGate::Allow` for loopback reopens `/admin/*` to any same-host proxy or
   tunnel. `admin_reload_gate_loopback_requires_local_token` pins it.
+- **A local admin can resume a `gw_` session over `/ws/chat`, and nothing else.** Upstream's
+  `/ws/chat` knows paired tokens and dashboard sessions only. Ours also admits a loopback peer
+  with this run's admin token, resume-only and without stamping, and its
+  `[comfy-gen] finished:` turns always carry their alerted files. A merge that re-stamps
+  `set_session_agent_alias` unconditionally, or drops a `local_admin` guard, lets the render
+  notifier recreate deleted sessions; `a_local_admin_socket_never_creates_or_stamps_a_missing_session`
+  and `the_admin_header_counts_only_from_loopback_with_this_runs_token` fail when it does.
 - **The WS chat path persists by append, not by whole-transcript rewrite.**
   - `persist_turn` → `append_turn` + `retain_tool_context_turns` is the post-turn writer.
   - Upstream's #9713 rewrite (`replace_conversation_state_if_exists` / `rewrite_messages_on`) deletes all of a session's tool context. Using it per turn would wipe tool context on every reconnect.
