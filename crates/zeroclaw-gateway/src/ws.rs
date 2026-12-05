@@ -1289,6 +1289,7 @@ async fn handle_socket(
             // lease and session permit.
             let mut client_gone = false;
             let mut next = Some(content);
+            let mut chained = false;
             while let Some(content) = next.take() {
                 next = process_chat_message(
                     &state,
@@ -1310,8 +1311,10 @@ async fn handle_socket(
                     &mut client_gone,
                     &mut session_watch,
                     local_admin,
+                    chained,
                 )
                 .await;
+                chained = true;
             }
             if client_gone {
                 return;
@@ -1502,6 +1505,7 @@ async fn handle_socket(
                 // same lease and session permit.
                 let mut client_gone = false;
                 let mut next = Some(content);
+                let mut chained = false;
                 while let Some(content) = next.take() {
                     next = process_chat_message(
                         &state,
@@ -1523,8 +1527,10 @@ async fn handle_socket(
                         &mut client_gone,
                         &mut session_watch,
                         local_admin,
+                        chained,
                     )
                     .await;
+                    chained = true;
                 }
                 if client_gone {
                     break;
@@ -2380,6 +2386,34 @@ fn finish_or_chain(
     Some(unread.join("\n\n"))
 }
 
+/// Answers a turn refused before it began with `frame`; a chained turn also refuses its steering and ends the hub's run.
+async fn refuse_turn<S>(
+    hub: &crate::ws_hub::TurnHub,
+    sender: &mut S,
+    client_gone: &mut bool,
+    steering_rx: &mut tokio::sync::mpsc::Receiver<String>,
+    content: &str,
+    chained: bool,
+    frame: &serde_json::Value,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    if chained {
+        refuse_unread_steering(
+            hub,
+            sender,
+            client_gone,
+            steering_rx,
+            vec![content.to_string()],
+        )
+        .await;
+    }
+    send_turn_frame(sender, client_gone, Message::Text(frame.to_string().into())).await;
+    if chained {
+        hub.finish(frame);
+    }
+}
+
 /// [`finish_or_chain`] for a socket still admitted to run turns; otherwise the unread steering is refused.
 #[allow(clippy::too_many_arguments)]
 async fn finish_or_chain_admitted(
@@ -2723,6 +2757,8 @@ async fn process_chat_message(
     session: &mut Option<crate::dashboard_session::SessionWatch>,
     // The socket is a local admin's: resume-only, and its alert turns carry their files.
     local_admin: bool,
+    // `content` is steering an earlier turn left unread, chained behind it on the hub.
+    chained: bool,
 ) -> Option<String> {
     use futures_util::StreamExt as _;
     use zeroclaw_runtime::agent::TurnEvent;
@@ -2734,7 +2770,16 @@ async fn process_chat_message(
         && let Some(ref backend) = state.session_backend
         && let Some((frame, _)) = local_admin_session_refusal(backend.as_ref(), session_key)
     {
-        send_turn_frame(sender, client_gone, Message::Text(frame.to_string().into())).await;
+        refuse_turn(
+            hub,
+            sender,
+            client_gone,
+            steering_rx,
+            content,
+            chained,
+            &frame,
+        )
+        .await;
         return None;
     }
 
@@ -2767,12 +2812,17 @@ async fn process_chat_message(
                 }
             }
             Err(()) => {
-                let err = serde_json::json!({
-                    "type": "error",
-                    "message": "session restore unavailable; retry the connection",
-                    "code": "SESSION_RESTORE_UNAVAILABLE"
-                });
-                send_turn_frame(sender, client_gone, Message::Text(err.to_string().into())).await;
+                let err = restore_unavailable_frame();
+                refuse_turn(
+                    hub,
+                    sender,
+                    client_gone,
+                    steering_rx,
+                    content,
+                    chained,
+                    &err,
+                )
+                .await;
                 return None;
             }
         }
@@ -3320,7 +3370,7 @@ async fn process_chat_message(
 
     match result {
         Ok(mut outcome) => {
-            let alerted = if local_admin && crate::render_alert::is_alert(content) {
+            let alerted = if local_admin && !chained && crate::render_alert::is_alert(content) {
                 let roots = crate::render_alert::delivery_roots(
                     &state.config.read(),
                     &turn_alias,
@@ -9445,5 +9495,360 @@ file: {still}"
         );
         drop(client);
         fixture.shutdown();
+    }
+
+    // ── Chained turns ──
+
+    /// Session store that steers the running turn at its first persisted row and can break the session there.
+    #[derive(Default)]
+    struct ChainProbeBackend {
+        rows: std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>,
+        late: std::sync::Mutex<Option<String>>,
+        delete_at_steer: bool,
+        break_restore_at_steer: bool,
+        gone: std::sync::atomic::AtomicBool,
+        restore_broken: std::sync::atomic::AtomicBool,
+        observer:
+            std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<crate::ws_hub::LiveFrame>>>,
+    }
+
+    impl ChainProbeBackend {
+        fn steering(late: &str) -> Self {
+            Self {
+                late: std::sync::Mutex::new(Some(late.to_string())),
+                ..Self::default()
+            }
+        }
+
+        fn is_gone(&self) -> bool {
+            self.gone.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Live frames the observer attached at the steer saw, up to and including the one marked `last`.
+        async fn observed_until_last(&self) -> Vec<serde_json::Value> {
+            let mut rx = self
+                .observer
+                .lock()
+                .unwrap()
+                .take()
+                .expect("an observer attached while the turn ran");
+            let mut frames = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("no frame marked last; observer saw {frames:?}"))
+                    .expect("live frame");
+                frames.push(serde_json::from_str(&frame.text).expect("frame JSON"));
+                if frame.last {
+                    break frames;
+                }
+            }
+        }
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for ChainProbeBackend {
+        fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            if self.is_gone() {
+                return Vec::new();
+            }
+            self.rows.lock().unwrap().clone()
+        }
+        fn append(
+            &self,
+            session_key: &str,
+            message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            if self.is_gone() {
+                return Ok(());
+            }
+            self.rows.lock().unwrap().push(message.clone());
+            if let Some(content) = self.late.lock().unwrap().take() {
+                let hub = crate::ws_hub::hub_for(session_key);
+                *self.observer.lock().unwrap() = hub.attach().map(|(rx, _)| rx);
+                hub.steer(content)
+                    .expect("the turn still takes steering while it persists");
+                if self.delete_at_steer {
+                    self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if self.break_restore_at_steer {
+                    self.restore_broken
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.rows
+                        .lock()
+                        .unwrap()
+                        .push(zeroclaw_providers::ChatMessage::user(
+                            "another writer's row",
+                        ));
+                }
+            }
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn session_exists(&self, _session_key: &str) -> bool {
+            !self.is_gone()
+        }
+        fn get_session_agent_alias(&self, _session_key: &str) -> std::io::Result<Option<String>> {
+            Ok((!self.is_gone()).then(|| "web".to_string()))
+        }
+        fn get_session_trim_breadcrumb(&self, _session_key: &str) -> std::io::Result<Option<bool>> {
+            if self
+                .restore_broken
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(std::io::Error::other("breadcrumb unreadable"));
+            }
+            Ok(None)
+        }
+    }
+
+    /// Serves `/ws/chat` with peer addresses and a rotated admin token.
+    async fn serve_chat_local_admin(
+        mut state: AppState,
+        root: &Path,
+    ) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+        state.pairing = Arc::new(zeroclaw_config::pairing::PairingGuard::new(
+            true,
+            &[],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
+        let token = state.pairing.rotate_admin_token(root).expect("admin token");
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local WebSocket gateway");
+        let addr = listener.local_addr().expect("gateway address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("local WebSocket gateway serves");
+        });
+        (addr, token, server)
+    }
+
+    /// Frames up to and including the first non-steering `error`, allowing `skip_done` `done` frames before it.
+    async fn frames_until_error(client: &mut WsClient, skip_done: usize) -> Vec<serde_json::Value> {
+        let mut frames = Vec::new();
+        let mut done = 0;
+        loop {
+            let frame = next_json_frame(client).await;
+            frames.push(frame.clone());
+            match frame["type"].as_str() {
+                Some("done") if done < skip_done => done += 1,
+                Some("done") | Some("aborted") => panic!("unexpected terminal frame: {frames:?}"),
+                Some("error") if frame["code"] != "STEERING_CLOSED" => break frames,
+                _ => {}
+            }
+        }
+    }
+
+    const LATE_ALERT_LABEL: &str = "label late-8b1e";
+
+    #[test]
+    fn steering_chained_on_a_local_admin_socket_is_not_an_alert() {
+        on_large_stack("ws-local-admin-chained-alert", || async {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (provider, provider_server) =
+                serve_anthropic_fixture(requests.clone(), |request| {
+                    anthropic_reply(if request.to_string().contains(LATE_ALERT_LABEL) {
+                        "two"
+                    } else {
+                        "one"
+                    })
+                })
+                .await;
+            let tmp = tempfile::tempdir().expect("temporary gateway root");
+            let config = anthropic_fixture_config(tmp.path(), provider);
+            let session_key = format!("{GW_SESSION_PREFIX}chained-alert");
+            let workspace = crate::render_alert::delivery_roots(&config, "web", &session_key)[0]
+                .join("renders");
+            std::fs::create_dir_all(&workspace).expect("workspace renders");
+            let workspace = workspace.canonicalize().expect("workspace");
+            let (clip_a, clip_b) = (
+                workspace.join("cg_alerted.mp4"),
+                workspace.join("cg_typed.mp4"),
+            );
+            std::fs::write(&clip_a, b"mp4").expect("alerted clip");
+            std::fs::write(&clip_b, b"mp4").expect("typed clip");
+            let (clip_a, clip_b) = (clip_a.display().to_string(), clip_b.display().to_string());
+            let alert = format!(
+                "{ALERT_HEAD}\n\njob cg-video-a-1 | label a | video | completed 22:18 UTC (submitted 22:08, 9m21s)\nfile: {clip_a}"
+            );
+            // A paired user's steer that reads like an alert, left unread by the alert turn.
+            let typed = format!(
+                "{ALERT_HEAD}\n\njob cg-video-b-1 | {LATE_ALERT_LABEL} | video | completed 22:19 UTC (submitted 22:09, 9m21s)\nfile: {clip_b}"
+            );
+            let backend = Arc::new(ChainProbeBackend::steering(&typed));
+            let mut state = crate::api::tests::test_state(config);
+            state.session_backend = Some(backend.clone());
+            let (gateway, token, gateway_server) = serve_chat_local_admin(state, tmp.path()).await;
+
+            let mut client =
+                connect_with_admin_token(gateway, &format!("session_id={session_key}"), &token)
+                    .await
+                    .expect("local admin upgrade");
+            assert_eq!(next_json_frame(&mut client).await["type"], "session_start");
+            send_chat(&mut client, &alert).await;
+
+            let mut replies = Vec::new();
+            while replies.len() < 2 {
+                let frame = next_json_frame(&mut client).await;
+                assert_ne!(frame["type"], "error", "unexpected error frame: {frame}");
+                if frame["type"] == "done" {
+                    replies.push(frame["full_response"].clone());
+                }
+            }
+            assert_eq!(
+                replies,
+                [format!("[VIDEO:{clip_a}]\n\none"), "two".to_string()],
+                "only the socket's own alert gets its file"
+            );
+            let rows = backend.rows.lock().unwrap().clone();
+            let roles: Vec<&str> = rows.iter().map(|row| row.role.as_str()).collect();
+            assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+            assert_eq!(rows[3].content, "two");
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.content.contains(&format!("[VIDEO:{clip_b}]")))
+            );
+
+            gateway_server.abort();
+            provider_server.abort();
+        });
+    }
+
+    #[test]
+    fn a_chained_turn_on_a_deleted_session_refuses_its_steering_and_ends_the_run() {
+        on_large_stack("ws-local-admin-chained-deleted", || async {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (provider, provider_server) =
+                serve_anthropic_fixture(requests.clone(), |_| anthropic_reply("one")).await;
+            let tmp = tempfile::tempdir().expect("temporary gateway root");
+            let session_key = format!("{GW_SESSION_PREFIX}chained-deleted");
+            let backend = Arc::new(ChainProbeBackend {
+                delete_at_steer: true,
+                ..ChainProbeBackend::steering(LATE_STEER)
+            });
+            let mut state =
+                crate::api::tests::test_state(anthropic_fixture_config(tmp.path(), provider));
+            state.session_backend = Some(backend.clone());
+            let (gateway, token, gateway_server) = serve_chat_local_admin(state, tmp.path()).await;
+
+            let mut client =
+                connect_with_admin_token(gateway, &format!("session_id={session_key}"), &token)
+                    .await
+                    .expect("local admin upgrade");
+            assert_eq!(next_json_frame(&mut client).await["type"], "session_start");
+            send_chat(&mut client, ALERT_HEAD).await;
+
+            let frames = frames_until_error(&mut client, 1).await;
+            let tail: Vec<(&str, &str)> = frames
+                .iter()
+                .skip_while(|f| f["type"] != "done")
+                .map(|f| {
+                    (
+                        f["type"].as_str().unwrap_or(""),
+                        f["code"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                tail,
+                [
+                    ("done", ""),
+                    ("error", "STEERING_CLOSED"),
+                    ("error", "SESSION_NOT_FOUND")
+                ],
+                "{frames:?}"
+            );
+            assert_eq!(frames[frames.len() - 2]["content"], LATE_STEER);
+
+            let observed = backend.observed_until_last().await;
+            let last = observed.last().expect("a terminal frame");
+            assert_eq!(last["code"], "SESSION_NOT_FOUND", "{observed:?}");
+            assert!(
+                observed
+                    .iter()
+                    .any(|f| f["code"] == "STEERING_CLOSED" && f["content"] == LATE_STEER),
+                "observers learn the steer was refused: {observed:?}"
+            );
+            assert!(
+                !crate::ws_hub::hub_for(&session_key).running(),
+                "the session's run ended"
+            );
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                1,
+                "no chained provider call"
+            );
+
+            gateway_server.abort();
+            provider_server.abort();
+        });
+    }
+
+    #[test]
+    fn a_chained_turn_that_cannot_restore_history_refuses_its_steering_and_ends_the_run() {
+        on_large_stack("ws-chained-restore-unavailable", || async {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (provider, provider_server) =
+                serve_anthropic_fixture(requests.clone(), |_| anthropic_reply("one")).await;
+            let tmp = tempfile::tempdir().expect("temporary gateway root");
+            let backend = Arc::new(ChainProbeBackend {
+                break_restore_at_steer: true,
+                ..ChainProbeBackend::steering(LATE_STEER)
+            });
+            let mut state =
+                crate::api::tests::test_state(anthropic_fixture_config(tmp.path(), provider));
+            state.session_backend = Some(backend.clone());
+            let (gateway, gateway_server) = serve_chat(state).await;
+
+            let (mut client, _) = connect_async(format!(
+                "ws://{gateway}/ws/chat?agent=web&session_id=chained-restore"
+            ))
+            .await
+            .expect("WebSocket upgrade");
+            assert_eq!(next_json_frame(&mut client).await["type"], "session_start");
+            send_chat(&mut client, "first").await;
+
+            let frames = frames_until_error(&mut client, 1).await;
+            let last = frames.last().expect("an error frame");
+            assert_eq!(last["code"], "SESSION_RESTORE_UNAVAILABLE", "{frames:?}");
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f["code"] == "STEERING_CLOSED" && f["content"] == LATE_STEER),
+                "the chained steer is refused on the socket: {frames:?}"
+            );
+
+            let observed = backend.observed_until_last().await;
+            assert_eq!(
+                observed.last().expect("a terminal frame")["code"],
+                "SESSION_RESTORE_UNAVAILABLE",
+                "{observed:?}"
+            );
+            assert!(
+                !crate::ws_hub::hub_for("gw_chained-restore").running(),
+                "the session's run ended"
+            );
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                1,
+                "no chained provider call"
+            );
+
+            gateway_server.abort();
+            provider_server.abort();
+        });
     }
 }
