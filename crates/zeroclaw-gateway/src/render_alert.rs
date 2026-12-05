@@ -138,43 +138,68 @@ pub(crate) fn alerted_files(content: &str, roots: &[PathBuf]) -> AlertFiles {
     out
 }
 
-/// Whether `text` already carries a marker of the file's kind for exactly its path.
+/// Whether a line of `text` is exactly the file's marker after trimming, the only form clients render and serve.
 fn has_marker(text: &str, file: &AlertedFile) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let open = file.kind.opener().to_ascii_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(&open) {
-        let inner = from + rel + open.len();
-        let Some(len) = text[inner..].find(']') else {
-            return false;
-        };
-        if text[inner..inner + len].trim() == file.path {
-            return true;
-        }
-        from = inner + len + 1;
-    }
-    false
+    let marker = file.marker();
+    text.lines().any(|line| line.trim() == marker)
 }
 
-/// `text` with a marker line at the top for every file it lacks; `None` when nothing is missing.
-fn with_markers(text: &str, files: &[AlertedFile]) -> Option<String> {
-    let missing: Vec<String> = files
-        .iter()
-        .filter(|f| !has_marker(text, f))
-        .map(AlertedFile::marker)
-        .collect();
-    if missing.is_empty() {
-        return None;
+/// Whether zc-codex shows `line` as the file at `path`: a padded or wrong-kind marker, or the bare path.
+fn shows_path(line: &str, path: &str) -> bool {
+    let line = line.trim();
+    let inner = line
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(line);
+    inner
+        .strip_prefix("IMAGE:")
+        .or_else(|| inner.strip_prefix("VIDEO:"))
+        .unwrap_or(inner)
+        .trim()
+        == path
+}
+
+/// `text` without the lines a client shows as any of `files`, blank runs collapsed when a line goes.
+fn without_shown_lines(text: &str, files: &[&AlertedFile]) -> String {
+    if !text
+        .lines()
+        .any(|line| files.iter().any(|f| shows_path(line, &f.path)))
+    {
+        return text.to_string();
     }
-    let head = missing.join("\n");
-    Some(if text.trim().is_empty() {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.split('\n') {
+        if files.iter().any(|f| shows_path(line, &f.path))
+            || (line.trim().is_empty() && kept.last().is_none_or(|prev| prev.trim().is_empty()))
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
+        kept.pop();
+    }
+    kept.join("\n")
+}
+
+/// Puts a marker line on top of `text` for every file it lacks, in place of lines showing that file; returns them.
+fn prepend_missing(text: &mut String, files: &[AlertedFile]) -> Vec<String> {
+    let missing: Vec<&AlertedFile> = files.iter().filter(|f| !has_marker(text, f)).collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let added: Vec<String> = missing.iter().map(|f| f.marker()).collect();
+    let head = added.join("\n");
+    let body = without_shown_lines(text, &missing);
+    *text = if body.trim().is_empty() {
         head
     } else {
-        format!("{head}\n\n{text}")
-    })
+        format!("{head}\n\n{body}")
+    };
+    added
 }
 
-/// Adds the missing markers to the reply and to the turn's last assistant row; returns the reply's added markers.
+/// Adds each missing marker to the reply, and to the last assistant row when no row of the turn has it; returns the reply's.
 pub(crate) fn ensure_markers(
     files: &[AlertedFile],
     response: &mut String,
@@ -183,27 +208,42 @@ pub(crate) fn ensure_markers(
     if files.is_empty() {
         return Vec::new();
     }
-    let added: Vec<String> = files
+    let added = prepend_missing(response, files);
+    let unsent: Vec<AlertedFile> = files
         .iter()
-        .filter(|f| !has_marker(response, f))
-        .map(AlertedFile::marker)
+        .filter(|f| {
+            !new_messages.iter().any(|m| {
+                matches!(m, ConversationMessage::Chat(chat)
+                    if chat.role == "assistant" && has_marker(&chat.content, f))
+            })
+        })
+        .cloned()
         .collect();
-    if let Some(text) = with_markers(response, files) {
-        *response = text;
+    if unsent.is_empty() {
+        return added;
     }
-    let last_assistant = new_messages.iter_mut().rev().find_map(|m| match m {
-        ConversationMessage::Chat(chat) if chat.role == "assistant" => Some(chat),
-        _ => None,
-    });
-    match last_assistant {
-        Some(chat) => {
-            if let Some(text) = with_markers(&chat.content, files) {
-                chat.content = text;
-            }
-        }
-        None => new_messages.push(ConversationMessage::Chat(ChatMessage::assistant(
+    let Some(last) = new_messages
+        .iter()
+        .rposition(|m| matches!(m, ConversationMessage::Chat(chat) if chat.role == "assistant"))
+    else {
+        new_messages.push(ConversationMessage::Chat(ChatMessage::assistant(
             response.clone(),
-        ))),
+        )));
+        return added;
+    };
+    let unsent_refs: Vec<&AlertedFile> = unsent.iter().collect();
+    for (index, message) in new_messages.iter_mut().enumerate() {
+        let ConversationMessage::Chat(chat) = message else {
+            continue;
+        };
+        if chat.role != "assistant" {
+            continue;
+        }
+        if index == last {
+            prepend_missing(&mut chat.content, &unsent);
+        } else {
+            chat.content = without_shown_lines(&chat.content, &unsent_refs);
+        }
     }
     added
 }
@@ -397,7 +437,7 @@ mod tests {
     #[test]
     fn a_marker_the_model_already_wrote_is_not_duplicated() {
         let files = [video("/w/renders/a.mp4"), image("/j/outputs/b.png")];
-        let reply = "Here it is:\n[video: /w/renders/a.mp4 ]\nLooks right.";
+        let reply = "Here it is:\n  [VIDEO:/w/renders/a.mp4]\t\nLooks right.";
         let mut response = reply.to_string();
         let mut messages = vec![ConversationMessage::Chat(ChatMessage::assistant(reply))];
         let added = ensure_markers(&files, &mut response, &mut messages);
@@ -405,6 +445,103 @@ mod tests {
         assert_eq!(response, format!("[IMAGE:/j/outputs/b.png]\n\n{reply}"));
         assert_eq!(assistant_text(&messages, 0), response);
         assert_eq!(response.matches("/w/renders/a.mp4").count(), 1);
+    }
+
+    #[test]
+    fn only_a_whole_line_canonical_marker_counts_as_delivered() {
+        let files = [video("/w/renders/a.mp4")];
+        for reply in [
+            "The clip is done, see [VIDEO:/w/renders/a.mp4] above.",
+            "[VIDEO:/w/renders/a.mp4] is the clip.",
+            "[video:/w/renders/a.mp4]",
+            "[Video:/w/renders/a.mp4]",
+            "[video: /w/renders/a.mp4 ]",
+        ] {
+            let mut response = reply.to_string();
+            let mut messages = vec![ConversationMessage::Chat(ChatMessage::assistant(reply))];
+            let added = ensure_markers(&files, &mut response, &mut messages);
+            let expected = format!("[VIDEO:/w/renders/a.mp4]\n\n{reply}");
+            assert_eq!(added, vec!["[VIDEO:/w/renders/a.mp4]"], "{reply}");
+            assert_eq!(response, expected, "{reply}");
+            assert_eq!(assistant_text(&messages, 0), expected, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_line_a_client_shows_as_the_file_gives_way_to_the_marker_line() {
+        let files = [video("/w/renders/a.mp4")];
+        for shown in [
+            "[VIDEO: /w/renders/a.mp4 ]",
+            "/w/renders/a.mp4",
+            "[IMAGE:/w/renders/a.mp4]",
+        ] {
+            let reply = format!("The clip is done:\n{shown}\n\nEnjoy.");
+            let mut response = reply.clone();
+            let mut messages = vec![ConversationMessage::Chat(ChatMessage::assistant(
+                reply.as_str(),
+            ))];
+            ensure_markers(&files, &mut response, &mut messages);
+            let expected = "[VIDEO:/w/renders/a.mp4]\n\nThe clip is done:\n\nEnjoy.";
+            assert_eq!(response, expected, "{shown}");
+            assert_eq!(assistant_text(&messages, 0), expected, "{shown}");
+        }
+    }
+
+    fn rows_with_marker(messages: &[ConversationMessage], marker: &str) -> usize {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                ConversationMessage::Chat(chat) if chat.role == "assistant" => Some(chat),
+                _ => None,
+            })
+            .map(|chat| chat.content.lines().filter(|l| l.trim() == marker).count())
+            .sum()
+    }
+
+    fn steered_turn(seg1: &str, seg2: &str) -> Vec<ConversationMessage> {
+        vec![
+            ConversationMessage::Chat(ChatMessage::user(HEADER)),
+            ConversationMessage::Chat(ChatMessage::assistant(seg1)),
+            ConversationMessage::Chat(ChatMessage::user("make it brighter next time")),
+            ConversationMessage::Chat(ChatMessage::assistant(seg2)),
+        ]
+    }
+
+    #[test]
+    fn a_steered_turn_carries_each_marker_once_across_its_rows() {
+        let files = [video("/w/renders/a.mp4")];
+        let marker = "[VIDEO:/w/renders/a.mp4]";
+
+        // The model put the marker in the first segment: nothing is added anywhere.
+        let seg1 = format!("{marker}\nThe clip finished.");
+        let seg2 = "Sure, brighter next time.";
+        let mut response = format!("{seg1}{seg2}");
+        let mut messages = steered_turn(&seg1, seg2);
+        assert!(ensure_markers(&files, &mut response, &mut messages).is_empty());
+        assert_eq!(response, format!("{seg1}{seg2}"));
+        assert_eq!(assistant_text(&messages, 1), seg1);
+        assert_eq!(assistant_text(&messages, 3), seg2);
+        assert_eq!(rows_with_marker(&messages, marker), 1);
+
+        // No row has it: the last row and the reply gain it once each.
+        let (seg1, seg2) = ("The clip finished.", "Sure, brighter next time.");
+        let mut response = format!("{seg1}{seg2}");
+        let mut messages = steered_turn(seg1, seg2);
+        let added = ensure_markers(&files, &mut response, &mut messages);
+        assert_eq!(added, vec![marker]);
+        assert_eq!(response, format!("{marker}\n\n{seg1}{seg2}"));
+        assert_eq!(assistant_text(&messages, 1), seg1);
+        assert_eq!(assistant_text(&messages, 3), format!("{marker}\n\n{seg2}"));
+        assert_eq!(rows_with_marker(&messages, marker), 1);
+
+        // A padded marker in the first segment gives way to the one on the last row.
+        let seg1 = "[VIDEO: /w/renders/a.mp4]\nThe clip finished.";
+        let mut response = format!("{seg1}{seg2}");
+        let mut messages = steered_turn(seg1, seg2);
+        ensure_markers(&files, &mut response, &mut messages);
+        assert_eq!(assistant_text(&messages, 1), "The clip finished.");
+        assert_eq!(assistant_text(&messages, 3), format!("{marker}\n\n{seg2}"));
+        assert_eq!(rows_with_marker(&messages, marker), 1);
     }
 
     #[test]
