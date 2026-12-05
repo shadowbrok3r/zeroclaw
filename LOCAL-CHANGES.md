@@ -135,7 +135,10 @@ refusals that do not end a turn. It does not read `content` yet.
 | `crates/zeroclaw-runtime/src/agent/agent.rs` | Tests only. `turn_streamed_with_steering_reads_messages_queued_before_it_starts_in_order` covers steering that reached a chained turn between turns (read in round 0). `..._leaves_what_it_never_read_in_the_channel_at_its_round_limit` and `..._when_cancelled` pin the contract the gateway drain relies on. |
 
 Conflict note: every terminal path of `process_chat_message` must end through
-`finish_or_chain` or `refuse_unread_steering`, never a bare `hub.finish`. A bare `finish`
+`finish_or_chain` or `refuse_unread_steering`, never a bare `hub.finish`. A refusal before
+the turn begins (`SESSION_RESTORE_UNAVAILABLE`, a local admin's deleted session) goes
+through `refuse_turn`, which on a chained turn refuses that turn's steering and then ends
+the hub, so observers get a terminal frame. A bare `finish`
 closes steering without draining it, and since the channel belongs to the socket, what it
 held surfaces in that socket's next turn or is lost with the socket, with no compile
 error. A new steering path must go through `TurnHub::steer`, not a raw sender, because
@@ -718,7 +721,9 @@ proxy or tunnel still needs the owner-only `gateway-admin.token`. Such a socket:
   missing or no longer configured gets `SESSION_AGENT_UNKNOWN`, an unreadable store
   `SESSION_RESTORE_UNAVAILABLE`. It checks again before stamping and before every turn (under
   the session permit), so a session deleted while the socket is open is refused rather than
-  recreated by the `running` state write;
+  recreated by the `running` state write. When the refused turn is steering chained behind
+  the previous one, that steering is answered `STEERING_CLOSED` (its text in `content`) on
+  this socket and every resumed one, and the hub ends with the refusal frame;
 - stamps no `origin_principal` and carries no approval subject. With
   `gateway.scope_sessions_to_device = true` it is refused like any caller without a device
   principal (`session_owned_by_other_device`); ubuntu-ai-amd runs with scoping off;
@@ -734,19 +739,26 @@ line starts with `[comfy-gen] finished:` gets a marker for each `file: <path>` l
 it is absolute, already canonical (no symlink anywhere in it, no `.` or `..`, as
 `session_media::read_image` requires), an existing regular file, and under the agent workspace
 or the session's comfy-jobs outputs (`<CG_JOBS_DIR, else install root/comfy-jobs>/records/<sha256 of
-the session key>/outputs`, where `jobs::delivered` caches images). A marker the reply already
-has for that exact path is not repeated; missing ones go on top, one per line, in alert order,
-in both `done.full_response` and the turn's last assistant row (a turn without one gains one).
+the session key>/outputs`, where `jobs::delivered` caches images). A marker counts only as a
+whole line that is exactly `[VIDEO:<path>]` or `[IMAGE:<path>]` after trimming, the form
+zc-codex (`media_tag`) renders and `session_media` serves; an inline, lowercase or padded one
+does not. Missing markers go on top, one per line, in alert order. `done.full_response` gains
+each one it lacks. The persisted rows gain each one no assistant row of the turn has, on the
+last assistant row (a turn without one gains one), so a turn continued by steering carries it
+once. A line zc-codex would also show as that file (a padded or wrong-kind marker, the bare
+path) is dropped where a marker is added, so the file renders once.
 `render_delivery::reconcile` keeps every marker for an alerted path, even on a turn that
-rendered. Refused paths are logged. The same text from any other socket gets none of this.
+rendered. Refused paths are logged. The same text from any other socket gets none of this,
+and neither does steering chained behind a turn on the local admin socket: only the message
+that socket sent is an alert.
 
 Not built: idle sockets observing turns another socket runs. zc-codex sees an alert turn
 through its state poll and history refresh.
 
 | File | Why |
 |---|---|
-| `crates/zeroclaw-gateway/src/render_alert.rs` (NEW) | `is_alert`, `delivery_roots`, `alerted_files` (path checks), `ensure_markers`. Tests `only_the_first_line_marks_an_alert`, `delivery_roots_are_the_agent_workspace_and_the_sessions_job_outputs`, `alerted_files_keep_only_canonical_media_files_inside_the_roots`, `a_message_without_the_alert_header_names_no_files`, `missing_markers_go_on_top_in_alert_order_and_are_added_once`, `a_marker_the_model_already_wrote_is_not_duplicated`, `a_marker_of_the_wrong_kind_or_path_does_not_count`, `only_the_last_assistant_row_gains_markers_and_a_turn_without_one_gets_a_row`, `no_alerted_files_changes_nothing`. |
-| `crates/zeroclaw-gateway/src/ws.rs` | `handle_ws_chat` takes the peer address as `Option<Extension<ConnectInfo<SocketAddr>>>` and branches to `handle_local_admin_socket` before the dashboard and paired-token paths; `is_local_admin`, `with_chat_protocol` (shared protocol echo), `local_admin_target`, `session_not_found_frame`, `SocketCaller.local_admin`. `handle_socket` refuses a missing session at the resume guard and again before stamping, and skips `set_session_agent_alias` for a local admin. `process_chat_message` takes `local_admin`: it refuses a turn on a deleted session, and its `Ok` arm runs `alerted_files`, `reconcile(.., protected)`, then `ensure_markers` before persisting. Fixture `ParkedTurnFixture::spawn_local_admin`. Tests `a_local_admin_socket_resumes_an_existing_session_as_its_stored_agent`, `the_admin_header_counts_only_from_loopback_with_this_runs_token`, `a_local_admin_socket_never_creates_or_stamps_a_missing_session`, `an_alert_turn_on_a_local_admin_socket_carries_every_alerted_file`, `an_alert_sent_on_a_normal_socket_gets_no_markers`. |
+| `crates/zeroclaw-gateway/src/render_alert.rs` (NEW) | `is_alert`, `delivery_roots`, `alerted_files` (path checks), `ensure_markers`. Tests `only_the_first_line_marks_an_alert`, `delivery_roots_are_the_agent_workspace_and_the_sessions_job_outputs`, `alerted_files_keep_only_canonical_media_files_inside_the_roots`, `a_message_without_the_alert_header_names_no_files`, `missing_markers_go_on_top_in_alert_order_and_are_added_once`, `a_marker_the_model_already_wrote_is_not_duplicated`, `only_a_whole_line_canonical_marker_counts_as_delivered`, `a_line_a_client_shows_as_the_file_gives_way_to_the_marker_line`, `a_steered_turn_carries_each_marker_once_across_its_rows`, `a_marker_of_the_wrong_kind_or_path_does_not_count`, `only_the_last_assistant_row_gains_markers_and_a_turn_without_one_gets_a_row`, `no_alerted_files_changes_nothing`. |
+| `crates/zeroclaw-gateway/src/ws.rs` | `handle_ws_chat` takes the peer address as `Option<Extension<ConnectInfo<SocketAddr>>>` and branches to `handle_local_admin_socket` before the dashboard and paired-token paths; `is_local_admin`, `with_chat_protocol` (shared protocol echo), `local_admin_target`, `session_not_found_frame`, `SocketCaller.local_admin`. `handle_socket` refuses a missing session at the resume guard and again before stamping, and skips `set_session_agent_alias` for a local admin. `process_chat_message` takes `local_admin` and `chained` (set by both call sites for every turn after the first of a chain): it refuses a turn on a deleted session through `refuse_turn`, as it now does `SESSION_RESTORE_UNAVAILABLE`, and its `Ok` arm runs `alerted_files` (only when not `chained`), `reconcile(.., protected)`, then `ensure_markers` before persisting. Fixtures `ParkedTurnFixture::spawn_local_admin`, `serve_chat_local_admin`, `ChainProbeBackend`. Tests `a_local_admin_socket_resumes_an_existing_session_as_its_stored_agent`, `the_admin_header_counts_only_from_loopback_with_this_runs_token`, `a_local_admin_socket_never_creates_or_stamps_a_missing_session`, `an_alert_turn_on_a_local_admin_socket_carries_every_alerted_file`, `an_alert_sent_on_a_normal_socket_gets_no_markers`, `steering_chained_on_a_local_admin_socket_is_not_an_alert`, `a_chained_turn_on_a_deleted_session_refuses_its_steering_and_ends_the_run`, `a_chained_turn_that_cannot_restore_history_refuses_its_steering_and_ends_the_run`. |
 | `crates/zeroclaw-gateway/src/render_delivery.rs` | `rewrite`, `rewrite_with` and `reconcile` take `protected` paths whose markers are always kept. Test `a_protected_marker_survives_a_turn_that_rendered_and_is_not_added_twice`. |
 | `crates/zeroclaw-gateway/src/lib.rs` | `mod render_alert;` |
 
@@ -754,7 +766,10 @@ Conflict note: keep `peer` optional in `handle_ws_chat`. A required `ConnectInfo
 upgrade on a router served without connect info, which the `ws.rs` test servers are. A new
 `set_session_*` call in `handle_socket`'s connect block must be skipped for `local_admin`: those
 writes upsert, so a local admin socket would recreate a deleted session with no compile error.
-A new `render_delivery::reconcile` call site must pass the alerted paths.
+A new `render_delivery::reconcile` call site must pass the alerted paths. A new
+`process_chat_message` call site must pass `chained = true` for every turn after the first of
+a chain; otherwise another socket's steering chained on a local admin socket gets the alert
+path, and a refused chained turn leaves the hub running.
 
 Companion change in `zeroclaw-homelab/comfy-gen`: the notifier that writes the alert text and
 connects with the admin token, read fresh from `gateway-admin.token` on every attempt because
