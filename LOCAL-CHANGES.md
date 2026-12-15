@@ -776,6 +776,23 @@ Companion change in `zeroclaw-homelab/comfy-gen`: the notifier that writes the a
 connects with the admin token, read fresh from `gateway-admin.token` on every attempt because
 the token rotates on every gateway start.
 
+### Per-file bootstrap cap is a runtime-profile setting (`bootstrap_max_chars`, config, runtime)
+
+Upstream hardcodes the per-file cap on injected workspace files (AGENTS.md,
+SOUL.md, TOOLS.md, ...): 6000 chars with `compact_context` (the default), 20,000
+without. Turning `compact_context` off to get the larger cap also changes the
+prompt layout (tool descriptions, shell-dialect and channel sections), and
+20,000 is itself a ceiling: on 2026-12-15 the director's AGENTS.md (6,499) was
+cut at 6000 and comfy's TOOLS.md (19,922) was 78 chars under 20,000.
+
+| File | Why |
+|---|---|
+| `crates/zeroclaw-config/src/schema.rs` | `runtime_profiles.<name>.bootstrap_max_chars` (`None`/`0` = built-in default), `effective_bootstrap_max_chars()`, and `ResolvedRuntime.bootstrap_max_chars`. |
+| `crates/zeroclaw-runtime/src/agent/system_prompt.rs` | `bootstrap_max_chars_for(compact_context, override)`: the one place the per-turn cap is chosen. |
+| `crates/zeroclaw-runtime/src/agent/loop_.rs`, `agent/turn/mod.rs`, `crates/zeroclaw-channels/src/orchestrator/mod.rs` | The four prompt builders call the helper instead of picking the constant themselves. |
+| `crates/zeroclaw-runtime/src/doctor/mod.rs` | `doctor` measures against the same cap, and drops the "set `compact_context = false`" hint when an explicit cap is set. |
+| `docs/book/src/ops/troubleshooting.md` | Names the setting as a fix. |
+
 ### Documentation
 
 | File | Why |

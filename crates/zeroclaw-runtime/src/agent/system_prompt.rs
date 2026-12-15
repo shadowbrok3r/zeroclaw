@@ -20,6 +20,19 @@ pub const BOOTSTRAP_MAX_CHARS: usize = 20_000;
 /// [`BOOTSTRAP_MAX_CHARS`] is the cap when it is off. Shared by the turn paths
 /// and `doctor` so they report the same budget.
 pub const COMPACT_BOOTSTRAP_MAX_CHARS: usize = 6000;
+
+/// Per-file bootstrap cap for a turn: the runtime profile's
+/// `bootstrap_max_chars` override when set, otherwise
+/// [`COMPACT_BOOTSTRAP_MAX_CHARS`] under `compact_context` and `None`
+/// ([`BOOTSTRAP_MAX_CHARS`]) without it. Every prompt builder and `doctor`
+/// go through this so they agree on the budget.
+#[must_use]
+pub fn bootstrap_max_chars_for(
+    compact_context: bool,
+    override_chars: Option<usize>,
+) -> Option<usize> {
+    override_chars.or(compact_context.then_some(COMPACT_BOOTSTRAP_MAX_CHARS))
+}
 /// Workspace files injected into every system prompt, unconditionally.
 pub const BOOTSTRAP_FILES: &[&str] =
     &["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md"];
@@ -899,6 +912,17 @@ fn inject_workspace_file(
 mod tests {
     use super::*;
     use zeroclaw_config::schema::SkillsPromptInjectionMode;
+
+    #[test]
+    fn bootstrap_max_chars_for_prefers_profile_override() {
+        assert_eq!(
+            bootstrap_max_chars_for(true, None),
+            Some(COMPACT_BOOTSTRAP_MAX_CHARS)
+        );
+        assert_eq!(bootstrap_max_chars_for(false, None), None);
+        assert_eq!(bootstrap_max_chars_for(true, Some(12_000)), Some(12_000));
+        assert_eq!(bootstrap_max_chars_for(false, Some(40_000)), Some(40_000));
+    }
 
     #[test]
     fn compact_skills_fall_back_to_full_when_loader_is_described_but_unavailable() {

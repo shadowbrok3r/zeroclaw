@@ -260,7 +260,7 @@ const WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL: &str = "Current WhatsApp group messa
 
 // System prompt functions live in `zeroclaw_runtime::agent::system_prompt`.
 pub use zeroclaw_runtime::agent::system_prompt::{
-    BOOTSTRAP_MAX_CHARS, COMPACT_BOOTSTRAP_MAX_CHARS, build_system_prompt,
+    BOOTSTRAP_MAX_CHARS, COMPACT_BOOTSTRAP_MAX_CHARS, bootstrap_max_chars_for, build_system_prompt,
     build_system_prompt_with_mode, build_system_prompt_with_mode_and_autonomy,
     build_system_prompt_with_mode_and_effective_tools,
 };
@@ -17877,11 +17877,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         effective_tool_names.retain(|name| !hidden_builtin_names.contains(*name));
         tool_descs.retain(|(name, _)| effective_tool_names.contains(name));
 
-        let bootstrap_max_chars = if agent.resolved.compact_context {
-            Some(COMPACT_BOOTSTRAP_MAX_CHARS)
-        } else {
-            None
-        };
+        let bootstrap_max_chars = bootstrap_max_chars_for(
+            agent.resolved.compact_context,
+            agent.resolved.bootstrap_max_chars,
+        );
         let startup_excluded_tools: &[String] = if risk_profile.level == AutonomyLevel::Full {
             &[]
         } else {

@@ -1,6 +1,5 @@
 use crate::agent::system_prompt::{
-    BOOTSTRAP_FILES, BOOTSTRAP_MAX_CHARS, COMPACT_BOOTSTRAP_MAX_CHARS, CONDITIONAL_BOOTSTRAP_FILES,
-    truncate_bootstrap_content,
+    BOOTSTRAP_FILES, BOOTSTRAP_MAX_CHARS, CONDITIONAL_BOOTSTRAP_FILES, truncate_bootstrap_content,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -1711,11 +1710,9 @@ fn check_agent_bootstrap_truncation(
         return;
     }
     let compact = config.effective_compact_context(alias);
-    let limit = if compact {
-        COMPACT_BOOTSTRAP_MAX_CHARS
-    } else {
-        BOOTSTRAP_MAX_CHARS
-    };
+    let override_chars = config.effective_bootstrap_max_chars(alias);
+    let limit = crate::agent::system_prompt::bootstrap_max_chars_for(compact, override_chars)
+        .unwrap_or(BOOTSTRAP_MAX_CHARS);
     let profile = agent_cfg.runtime_profile.trim();
     for &name in BOOTSTRAP_FILES.iter().chain(CONDITIONAL_BOOTSTRAP_FILES) {
         let Ok(content) = std::fs::read_to_string(workspace_dir.join(name)) else {
@@ -1736,7 +1733,9 @@ fn check_agent_bootstrap_truncation(
             ("discarded", discarded.as_str()),
             ("limit", limit_arg.as_str()),
         ];
-        let key = if !compact {
+        // An explicit `bootstrap_max_chars` is the operator's chosen cap, so
+        // the compact_context hint no longer applies.
+        let key = if !compact || override_chars.is_some() {
             "cli-doctor-bootstrap-file-truncated"
         } else if profile.is_empty() {
             "cli-doctor-bootstrap-file-truncated-compact-no-profile"
