@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::{Config, MultimodalConfig, PacingConfig, ResolvedContextLimits};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 use zeroclaw_tool_call_parser::{strip_think_tags, strip_trailing_terminal_markers};
 
@@ -112,6 +113,7 @@ pub(crate) async fn finish_after_max_iterations(
     reported_usage: Option<super::ReportedRequestUsage>,
     observer: &dyn crate::observability::Observer,
     vision_source: Option<super::VisionProviderSource<'_>>,
+    tool_context: super::ToolContextRetention<'_>,
 ) -> Result<String> {
     // Fork: `SummaryThenStop` asks for the final summary exactly as
     // `GracefulSummary` does, then fails the turn with the iteration-cap
@@ -147,6 +149,7 @@ pub(crate) async fn finish_after_max_iterations(
         reported_usage,
         observer,
         vision_source,
+        tool_context,
     )
     .await;
     let Some(before_summary) = before_summary else {
@@ -209,6 +212,9 @@ async fn summarize_after_max_iterations(
     reported_usage: Option<super::ReportedRequestUsage>,
     observer: &dyn crate::observability::Observer,
     vision_source: Option<super::VisionProviderSource<'_>>,
+    // The summary request leaves out older turns' tool rows, as every ordinary
+    // request does; it is prepared from that view, before and after each trim.
+    tool_context: super::ToolContextRetention<'_>,
 ) -> Result<String> {
     let exhaustion = limit.explanation();
     ::zeroclaw_log::record!(
@@ -282,8 +288,8 @@ async fn summarize_after_max_iterations(
         None => (model_provider, provider_name, model, dispatch_model),
     };
     let summary_prompt = ChatMessage::user(format!(
-        "{exhaustion}. Please provide your best answer based on the work completed so far. \
-         Summarize what you accomplished and what remains to be done."
+        "{exhaustion}{}",
+        crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
     ));
     let summary_prompt_mirror = summary_prompt.clone();
 
@@ -297,6 +303,9 @@ async fn summarize_after_max_iterations(
     // final-summary billed work. Declared outside the call block so the
     // match arms below can read it after the future completes.
     let mut summary_attempts = Vec::new();
+    // Estimate of the request actually dispatched (the collapsed view plus the
+    // summary prompt), for the display-only fallback below.
+    let mut dispatched_estimate = 0u64;
     let summary_call = {
         // Preparation and hooks belong to the same timeout/cancellation scope
         // as dispatch; only a successful summary persists the prompt.
@@ -304,8 +313,8 @@ async fn summarize_after_max_iterations(
             // Exclude the synthetic prompt so trailing tool-result images
             // remain in the latest run and receive normal image validation.
             let mut messages = super::vision_route::prepare_messages_for_iteration(
-                history,
-                multimodal_config,
+                &tool_context.request_view(history, *crumb_present).messages,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
             )
@@ -387,8 +396,8 @@ async fn summarize_after_max_iterations(
                     }
                     dropped_turns += 1;
                     messages = super::vision_route::prepare_messages_for_iteration(
-                        history,
-                        multimodal_config,
+                        &tool_context.request_view(history, *crumb_present).messages,
+                        ImagePreparationPolicy::for_turn(multimodal_config, config),
                         degrade_strip_images,
                         image_cache.as_deref_mut(),
                     )
@@ -477,6 +486,7 @@ async fn summarize_after_max_iterations(
                 }
                 break;
             }
+            dispatched_estimate = crate::agent::history::estimate_history_tokens(&messages) as u64;
             let summary_request = zeroclaw_providers::ChatRequest {
                 messages: &messages,
                 tools: None, // No tools — force a text response
@@ -580,7 +590,7 @@ async fn summarize_after_max_iterations(
                 .as_ref()
                 .and_then(|u| u.input_tokens)
                 .is_none()
-                .then(|| crate::agent::history::estimate_history_tokens(history) as u64)
+                .then_some(dispatched_estimate)
                 .filter(|&est| est > 0);
             if let Some(est) = accepted_estimate {
                 for summary in &mut summary_attempts {
@@ -816,6 +826,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
     }
@@ -865,6 +876,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect_err("SummaryThenStop must fail the turn");
@@ -1246,6 +1258,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
+                crate::agent::turn::ToolContextRetention::keep_all(),
             )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1396,6 +1409,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
+                crate::agent::turn::ToolContextRetention::keep_all(),
             )
             .await
             .expect("graceful summary succeeds");
@@ -1471,6 +1485,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
+                crate::agent::turn::ToolContextRetention::keep_all(),
             )
             .await
             .expect_err("summary prompt must be included in the floor decision");
@@ -1501,6 +1516,123 @@ mod graceful_summary_metering_tests {
             assert!(!retained.breadcrumb);
             assert_eq!(retained.retained_messages.len(), 2);
         }
+    }
+
+    // The summary request leaves out older turns' tool rows exactly as an
+    // ordinary request does, instead of resending output the collapse hid.
+    #[tokio::test]
+    async fn graceful_summary_sends_the_collapsed_view_of_older_turns() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            ..Default::default()
+        };
+        let mut history = Vec::new();
+        for n in 1..=4 {
+            history.push(ChatMessage::user(format!("request {n}")));
+            history.push(ChatMessage::assistant(format!(
+                r#"{{"tool_calls":[{{"id":"call_{n}","name":"shell","arguments":"{{}}"}}]}}"#
+            )));
+            history.push(ChatMessage::tool(format!(
+                r#"{{"tool_call_id":"call_{n}","content":"output of turn {n} {}"}}"#,
+                "x".repeat(2_000)
+            )));
+            history.push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        let working_history = history.clone();
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let mut memory_preamble = None;
+        let mut crumb_present = false;
+        let summary = finish_after_max_iterations(
+            &mut memory_preamble,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-collapsed-summary",
+            &knobs,
+            Some(&event_tx),
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut crumb_present,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention {
+                keep_prior_turns: 1,
+                known_tools: &known,
+            },
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), summary)
+            .await
+            .expect("graceful summary should succeed");
+
+        // The provider reported no input tokens, so the accepted summary
+        // carries an estimate. It is of the collapsed request that was sent,
+        // not of the full working history.
+        let mut estimates = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::Usage {
+                estimated_input_tokens: Some(estimate),
+                accepted: true,
+                ..
+            } = event
+            {
+                estimates.push(estimate);
+            }
+        }
+        let full = crate::agent::history::estimate_history_tokens(&working_history) as u64;
+        assert_eq!(estimates.len(), 1, "one accepted summary estimate");
+        assert!(
+            estimates[0] < full,
+            "estimate {} counts hidden tool output (full history {full})",
+            estimates[0]
+        );
+
+        let captured = seen.lock().unwrap().join("\n");
+        for n in [1, 2] {
+            assert!(
+                !captured.contains(&format!("output of turn {n}")),
+                "turn {n}'s collapsed tool output reached the summary request: {captured}"
+            );
+            assert!(captured.contains(&format!("answer {n}")), "{captured}");
+        }
+        for n in [3, 4] {
+            assert!(
+                captured.contains(&format!("output of turn {n}")),
+                "turn {n} is inside the retention window: {captured}"
+            );
+        }
+        assert_eq!(
+            history[..working_history.len()]
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            working_history
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            "the working history keeps every row"
+        );
     }
 
     // The summary request must drop declared audio attachments before dispatch,
@@ -1560,6 +1692,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1644,6 +1777,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1743,6 +1877,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1825,6 +1960,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1917,6 +2053,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1972,6 +2109,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -2059,6 +2197,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -2149,6 +2288,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -2433,6 +2573,25 @@ mod tests {
             tree.to_string(),
             "Agent exhausted the execution-tree iteration budget"
         );
+    }
+
+    /// Transcript owners drop the synthetic summary prompt by shape; the shape
+    /// must follow what this exit actually writes for every limit kind.
+    #[test]
+    fn the_summary_prompt_this_exit_writes_is_recognised() {
+        use crate::agent::history_trim::{
+            MAX_ITERATION_SUMMARY_PROMPT_SUFFIX, is_max_iteration_summary_prompt,
+        };
+        for limit in [
+            CompletionLimit::LocalIterations(10),
+            CompletionLimit::ExecutionTree,
+        ] {
+            let prompt = format!(
+                "{}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}",
+                limit.explanation()
+            );
+            assert!(is_max_iteration_summary_prompt(&prompt), "{prompt}");
+        }
     }
 }
 

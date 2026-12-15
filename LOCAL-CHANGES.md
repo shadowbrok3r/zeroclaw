@@ -406,8 +406,9 @@ tag (`[ACT emotion="playful"]`) reached `/ws/chat` as one chunk just before
 
 | File | Why |
 |---|---|
-| `crates/zeroclaw-runtime/src/agent/turn/protocol_detect.rs` | `bracket_candidate_is_prose()`: a held `[`/`{` candidate is prose when its first JSON value is a syntax error, or a complete value that is not a known-tool envelope. An incomplete value (serde EOF) and a growing `[tool_call]` opener are not. |
-| `crates/zeroclaw-runtime/src/agent/turn/stream_guard.rs` | `StreamTextGuard::push` releases such a candidate at once. `prose_bracket_tests` cover avatar tags, prose brackets, a suppressed known-tool envelope and an incomplete one. |
+| `crates/zeroclaw-tool-call-parser/src/protocol_detect.rs` (runtime's `agent/turn/protocol_detect.rs` before v0.9.1) | `bracket_candidate_is_prose()`: a held `[`/`{` candidate is prose when its first JSON value is a syntax error, or a complete value that is not a known-tool envelope. An incomplete value (serde EOF) and a growing `[tool_call]` opener are not. |
+| `crates/zeroclaw-tool-call-parser/src/stream_guard.rs` | Step 9 of `evaluate_pending` releases such a candidate's opening delimiter and re-scans the rest. Upstream moved the guard here in #12445. |
+| `crates/zeroclaw-runtime/src/agent/turn/stream_guard.rs` | Now upstream's thin adapter plus `prose_bracket_tests`, which drive the guard through it. `prose_bracket_tests` cover avatar tags, prose brackets, a suppressed known-tool envelope and an incomplete one. |
 
 ### A blocked shell command asks the operator instead of dead-ending
 
@@ -611,7 +612,7 @@ died mid-trim left its temp file behind (3.1 GB of `runtime-trace.tmp.*`).
 
 | File | Why |
 |---|---|
-| `crates/zeroclaw-log/src/writer.rs` | The worker counts appends and trims back to `max_entries` only once the file holds `max_entries + max_entries / 4` lines, counting the file once at startup. A failed trim removes its temp file, and writer init removes `<stem>.tmp.<pid>.<nanos>` files not written for ten minutes. Tests: `rolling_trims_only_after_a_quarter_window_past_max_entries`, `rolling_appends_below_the_high_water_mark_keep_the_same_file`, `rolling_counts_lines_already_in_the_file_at_startup`, `init_removes_stale_rolling_trim_temp_files`. |
+| `crates/zeroclaw-log/src/writer.rs` | **Since v0.9.1 only the stale-temp sweep is fork code:** upstream #13201 / #12643 adopted the quarter-window trim and the failed-trim cleanup, and the fork's `rolling_high_water` code and its three trim tests were dropped for upstream's. Before v0.9.1: the worker counts appends and trims back to `max_entries` only once the file holds `max_entries + max_entries / 4` lines, counting the file once at startup. A failed trim removes its temp file, and writer init removes `<stem>.tmp.<pid>.<nanos>` files not written for ten minutes. Tests: `rolling_trims_only_after_a_quarter_window_past_max_entries`, `rolling_appends_below_the_high_water_mark_keep_the_same_file`, `rolling_counts_lines_already_in_the_file_at_startup`, `init_removes_stale_rolling_trim_temp_files`. |
 | `crates/zeroclaw-config/src/schema.rs`, `docs/book/src/ops/observability.md`, `docs/book/src/architecture/logging.md` | The window and cleanup contract; `rotating` added to the mode list. |
 
 ### Per-session routing headers: `{session_hash}` in `extra_headers` (providers)
@@ -937,6 +938,43 @@ take the fork's 11 arguments); no `contains("__")` admission came back in
 - `zeroclaw config migrate` (schema v4) on each host after its first v0.9.0 start; the
   shop box and the warehouse controller configs use none of the retired keys.
 
+## v0.9.1 merge record (2026-12-15)
+
+`v0.9.1` (`3dfe4a2932`, 536 commits over v0.9.0) merged into `main` from branch
+`upstream-merge/v0.9.1`: 30 files conflicted (87 hunks).
+
+**Superseded by upstream** (resolved toward upstream):
+- Approval arguments (`4f1b6ca5f5`) → #12883. Both sides had picked `TurnEvent::ApprovalRequest.arguments`. The gateway now uses upstream's `display_arguments`: secret keys are redacted at any depth (`redact_args` only did the top level), values are never truncated, and the field is omitted above 16 KiB instead of sent as `null`. `approval::redact_args` is no longer called outside its tests.
+- Rolling trace trim (`8fe9bf02ea`) → #13201 / #12643; only the stale-temp sweep is kept.
+- `agent_scoped.rs` `supersede`: git kept both impls (E0201). Upstream's, which delegates to `supersede_for_agent` (#12782), is kept.
+- `looks_like_secret_key` is upstream's `zeroclaw_infra::redact` copy (same list).
+
+**Re-ported onto upstream's shape:**
+- Stream-guard bracket prose (`5e0223ab0e`) moved with the guard into `zeroclaw-tool-call-parser` (#12445).
+- Shell `attachment_commands` (`fe3f91f0ba`) now decorates the `ToolResult` of upstream's shared `run_shell_command` (#11456 memory watchdog).
+- Shell-approval escalation (`26120e6e8b`, `34df5789e7`, `f1e815668f`) on upstream's `ShellGrammar` checks (#11994); `operator_can_override` still takes the dialect.
+- Web-tools bridge: `web_search_tool()` gains #12894's SearXNG CA path and the Firecrawl, Autom and Sofya overrides.
+- `/ws/chat`: upstream's `ask_user` / `escalate_to_human` capability (#12886), session titles (#13174), `context_display`, and the live-agent checks are ported into the turn-hub chains. Questions are per socket and fail at once on detach or session end, unlike parked approvals; `channel_message` frames are live-only. A turn whose agent is no longer dispatchable is refused through `refuse_turn`, chained steering included.
+- Admin routes: upstream's `request_is_local` (a request relayed by a trusted forwarding proxy is not local, #12792 / #12281) plus the fork's local admin token, on `/admin/shutdown`, `/admin/reload` and `/admin/sop/*`.
+- Cron `cron_result` frames are gated on upstream's `announce_delivery_decision` (#11918), so a quiet `NO_REPLY` run sends no frame to the app. `deliver_announcement` checks app delivery before upstream's disabled-instance refusal (#12502).
+- Session metadata reads `principal_id, origin_principal, title`; the `title` migration follows `origin_principal`.
+
+**Dropped:**
+- Upstream test `a_prompt_queued_behind_a_running_turn_is_refused_after_the_agent_is_disabled`: under the fork, a second socket's prompt during a running turn becomes steering, so "queued behind the permit" cannot happen.
+
+**Silent mis-merges found and fixed:**
+- `max_iter.rs`: `finish_after_max_iterations` lost #12506's `tool_context` parameter and its pass-through.
+- `shell.rs`: a closing brace after `is_existing_image_file`.
+- AgentContext.tsx: `transitionToSession(id, true)` → `{ force: true }` (upstream changed the second argument to an options object).
+- Test literals and call sites: `origin_principal` in `acp_session_store.rs`, `delegate_admits_with_mcp` → `delegate_admits` (the fork has no MCP exception), `sop_admin_request` → `sop_admin_dispatch`, and the `memory_learning` example's embedding import.
+- Fix beyond the merge: the authorized session delete in `session_sqlite.rs` now also deletes the session's tool context, as every other delete path does.
+- New lints from #13191 on fork code: `#[allow]` → `cfg_attr(64-bit, expect(result_large_err))`, `#[expect(too_many_arguments)]` on `WebhookChannel::new`, one collapsible `if`.
+
+**Validation:**
+- `cargo +1.98.0 clippy --workspace --exclude zeroclaw-desktop --all-targets --features tools-compat -- -D warnings` is clean. On 1.97.1 the `result_large_err` expectations, upstream's included, report as unfulfilled.
+- `cargo fmt --all --check` is clean. Dashboard `tsc --noEmit` is clean.
+- Tests ran with an isolated `HOME`; see the PR for the results.
+
 ## Behavior deltas vs upstream
 
 Re-check these after every upstream merge; they are easy to silently lose:
@@ -977,8 +1015,9 @@ Re-check these after every upstream merge; they are easy to silently lose:
   are not retried. Upstream's `GracefulSummary` default records a capped run as `ok`.
 - **Loop-detector repeats are same tool plus same arguments** in all three
   detectors; upstream's no-progress and ping-pong detectors trip on per-item calls.
-- **Rolling trace trim is chunked** (`rolling_high_water`) and stale trim temps are
-  removed at init; upstream rewrites the file on every event past the cap.
+- **Stale rolling-trim temps are removed at init** (`remove_stale_trim_temps`).
+  Since v0.9.1 upstream trims in quarter-window batches itself (#13201); the sweep of
+  temps left by a process that died mid-trim is still fork-only.
 - **`shell` declares images for `[shell_tool] attachment_commands` programs.**
   Upstream's shell output is text only (#10938). `shell_declares_images_only_for_listed_programs`
   pins both sides.

@@ -1,9 +1,17 @@
-//! Out-of-band SOP approval surface (EPIC C, C6; EPIC G broker).
+//! Out-of-band SOP approval surface, routed through the approval broker.
 //!
 //! `GET /admin/sop/pending`, `GET /admin/sop/logs`, `POST /admin/sop/approve`,
 //! `POST /admin/sop/deny`.
-//! Loopback requests require the gateway admin token; remote requests require paired bearer auth.
-//! Approval principals are derived from authenticated transport credentials.
+//! Auth reuses the vetted `/admin/reload` gate. A local caller (loopback
+//! peer, and not a request relayed through a trusted forwarding proxy) must
+//! present this run's gateway admin token (`X-ZeroClaw-Admin-Token`), because a
+//! same-host proxy or tunnel relays remote callers from loopback. It is
+//! attributed as `cli` UNLESS pairing is required and it also presents a valid
+//! bearer token, in which case it is attributed as `http` (the authenticated
+//! subject); a non-local caller needs `gateway.allow_remote_admin` + pairing
+//! and passes `require_auth`, attributed as an `http` principal. The principal
+//! is ALWAYS derived from the transport here, never from the request body.
+//! Resolution funnels through `resolve_via_broker`; `sop_engine = None` yields 503.
 
 use std::net::SocketAddr;
 
@@ -63,11 +71,35 @@ fn authorize(
     peer: &SocketAddr,
     headers: &HeaderMap,
 ) -> Result<ApprovalPrincipal, JsonErr> {
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = crate::request_is_local(Some(*peer), headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::RequireLocalToken => {
+            // A local caller needs this run's admin token: loopback alone is not
+            // proof of a local operator when a same-host proxy relays traffic.
             crate::require_gateway_admin_token(state, headers)?;
+            // If pairing is actually REQUIRED and it ALSO presents a valid paired
+            // bearer token, capture that authenticated identity instead of
+            // discarding it as anonymous CLI - otherwise a local dashboard/HTTP
+            // client with a valid token and `http:<hash>` group membership would
+            // be rejected as an anonymous `cli(None)` (no identity, so it can
+            // never satisfy a required-group policy), while the SAME token from a
+            // non-loopback peer (the `RequireAuth` arm below) resolves correctly.
+            //
+            // Gated on `require_pairing`: when pairing is OFF,
+            // `authenticate_and_hash` treats EVERY token as valid (a no-op
+            // pass-through for that mode - see `PairingGuard::is_authenticated`),
+            // so deriving an identity from an unauthenticated header in that mode
+            // would let any caller-supplied bearer value fabricate an approval
+            // identity. WS already only derives a subject when auth is actually
+            // meaningful; this matches that.
             let subject = require_pairing
                 .then(|| crate::api::extract_bearer_token(headers))
                 .flatten()
@@ -245,8 +277,7 @@ fn resolve(
     let engine = state.sop_engine.as_ref().ok_or_else(sop_disabled)?;
     let outcome = {
         let mut guard = engine.lock().map_err(|_| lock_poisoned())?;
-        // EPIC G: route through the broker (membership + quorum). With no
-        // `[sop.approval]` policy this is exactly `resolve_gate`.
+        // Route through the broker (membership + quorum).
         guard
             .resolve_via_broker_deferred(run_id, decision, principal)
             .map_err(|e| {
