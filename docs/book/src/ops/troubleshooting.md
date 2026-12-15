@@ -238,7 +238,7 @@ The 6000-character cut is per file. The whole-prompt budget `max_system_prompt_c
 
 To see it, run `zeroclaw doctor`: it prints a `[workspace]` warning per over-cap file with retained, total and discarded counts, and is the repeatable check. The daemon log carries the same counts once per process under `agent.bootstrap_file_truncated` when a file is first cut and again whenever its size changes; logs are best-effort, so the absence of the line in a recent trace does not mean the file fits.
 
-Fix it by shortening the file, or set `compact_context = false` in the agent's runtime profile (the cap becomes 20000 characters). An agent with no `runtime_profile` needs one created and assigned first. `prompt_injection_mode` controls skills, not this cap.
+Fix it by shortening the file, by setting `bootstrap_max_chars` in the agent's runtime profile (an explicit per-file cap that applies with or without `compact_context`; `0` or unset keeps the default), or by setting `compact_context = false` there (the cap becomes 20000 characters, but the prompt layout changes too). An agent with no `runtime_profile` needs one created and assigned first. `prompt_injection_mode` controls skills, not this cap.
 
 ### Gateway unreachable
 

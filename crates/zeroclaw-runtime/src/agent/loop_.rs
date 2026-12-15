@@ -2173,11 +2173,10 @@ async fn run_inner(
         ));
         }
         retain_registered_tool_descriptions(&mut tool_descs, &tools_registry);
-        let bootstrap_max_chars = if eff_compact_context {
-            Some(crate::agent::system_prompt::COMPACT_BOOTSTRAP_MAX_CHARS)
-        } else {
-            None
-        };
+        let bootstrap_max_chars = crate::agent::system_prompt::bootstrap_max_chars_for(
+            eff_compact_context,
+            agent.resolved.bootstrap_max_chars,
+        );
         let prompt_excluded_tools = {
             let mut excluded = message
                 .as_deref()
@@ -4243,11 +4242,10 @@ async fn process_message_inner(
             );
         }
 
-        let bootstrap_max_chars = if eff_compact_context {
-            Some(crate::agent::system_prompt::COMPACT_BOOTSTRAP_MAX_CHARS)
-        } else {
-            None
-        };
+        let bootstrap_max_chars = crate::agent::system_prompt::bootstrap_max_chars_for(
+            eff_compact_context,
+            agent.resolved.bootstrap_max_chars,
+        );
         let native_tools = model_provider
             .capabilities_for_model(&model_name)
             .native_tool_calling;

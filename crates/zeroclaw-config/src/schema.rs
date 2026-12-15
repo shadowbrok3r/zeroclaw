@@ -4209,6 +4209,9 @@ pub struct ResolvedRuntime {
     pub tool_call_dedup_exempt: Vec<String>,
     pub tool_filter_groups: Vec<ToolFilterGroup>,
     pub max_system_prompt_chars: usize,
+    /// Per-file cap on injected workspace bootstrap files (AGENTS.md, SOUL.md, ...).
+    /// `None` = built-in default (6000 when `compact_context`, else 20,000).
+    pub bootstrap_max_chars: Option<usize>,
     pub thinking: crate::scattered_types::ThinkingConfig,
     pub history_pruning: crate::scattered_types::HistoryPrunerConfig,
     pub eval: crate::scattered_types::EvalConfig,
@@ -4403,6 +4406,7 @@ impl Default for ResolvedRuntime {
             tool_call_dedup_exempt: Vec::new(),
             tool_filter_groups: Vec::new(),
             max_system_prompt_chars: default_max_system_prompt_chars(),
+            bootstrap_max_chars: None,
             thinking: crate::scattered_types::ThinkingConfig::default(),
             history_pruning: crate::scattered_types::HistoryPrunerConfig::default(),
             eval: crate::scattered_types::EvalConfig::default(),
@@ -5230,6 +5234,15 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// Operator override for the per-file bootstrap cap. `None` (unset or `0`)
+    /// keeps the built-in default chosen by `compact_context`.
+    #[must_use]
+    pub fn effective_bootstrap_max_chars(&self, agent_alias: &str) -> Option<usize> {
+        self.runtime_profile_for_agent(agent_alias)
+            .and_then(|p| p.bootstrap_max_chars)
+            .filter(|n| *n > 0)
+    }
+
     #[must_use]
     pub fn effective_parallel_tools(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
@@ -5314,6 +5327,7 @@ impl Config {
             tool_dispatcher: self.effective_tool_dispatcher(agent_alias),
             tool_call_dedup_exempt: self.effective_tool_call_dedup_exempt(agent_alias),
             max_system_prompt_chars: self.effective_max_system_prompt_chars(agent_alias),
+            bootstrap_max_chars: self.effective_bootstrap_max_chars(agent_alias),
             max_tool_result_chars: self.effective_max_tool_result_chars(agent_alias),
             keep_tool_context_turns: self.effective_keep_tool_context_turns(agent_alias),
             prompt_injection_mode: self.effective_skills_prompt_mode(agent_alias),
@@ -16164,6 +16178,10 @@ pub struct RuntimeProfileConfig {
     pub deferred_builtin_tools: bool,
     /// Maximum characters for the assembled system prompt. `None` inherits.
     pub max_system_prompt_chars: Option<usize>,
+    /// Per-file cap on injected workspace bootstrap files (AGENTS.md, SOUL.md,
+    /// TOOLS.md, ...). `None` or `0` keeps the built-in default: 6000 with
+    /// `compact_context`, 20,000 without.
+    pub bootstrap_max_chars: Option<usize>,
     /// Maximum characters for a single tool result. `None` inherits.
     pub max_tool_result_chars: Option<usize>,
     /// Number of completed turns before the running one whose tool-call and
@@ -16235,6 +16253,7 @@ impl Default for RuntimeProfileConfig {
             tool_call_dedup_exempt: Vec::new(),
             deferred_builtin_tools: false,
             max_system_prompt_chars: None,
+            bootstrap_max_chars: None,
             max_tool_result_chars: None,
             keep_tool_context_turns: None,
             memory_recall_limit: None,
@@ -37867,6 +37886,41 @@ timeout_secs = 0
                 .to_string()
                 .contains("agents.default.precheck.timeout_secs")
         );
+    }
+
+    #[test]
+    async fn runtime_profile_bootstrap_max_chars_resolves_per_agent() {
+        let raw = r#"
+[agents.big]
+model_provider = "custom.default"
+risk_profile = "default"
+runtime_profile = "big"
+
+[agents.plain]
+model_provider = "custom.default"
+risk_profile = "default"
+runtime_profile = "plain"
+
+[agents.zero]
+model_provider = "custom.default"
+risk_profile = "default"
+runtime_profile = "zero"
+
+[runtime_profiles.big]
+bootstrap_max_chars = 12000
+
+[runtime_profiles.plain]
+
+[runtime_profiles.zero]
+bootstrap_max_chars = 0
+"#;
+        let cfg = parse_test_config(raw);
+        assert_eq!(cfg.effective_bootstrap_max_chars("big"), Some(12_000));
+        assert_eq!(cfg.effective_bootstrap_max_chars("plain"), None);
+        assert_eq!(cfg.effective_bootstrap_max_chars("zero"), None);
+        let resolved = cfg.resolved_agent_config("big").expect("big resolves");
+        assert_eq!(resolved.resolved.bootstrap_max_chars, Some(12_000));
+        assert!(resolved.resolved.compact_context);
     }
 
     #[test]

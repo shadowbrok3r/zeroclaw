@@ -4493,11 +4493,10 @@ fn build_owned_step_system_prompt(
         .iter()
         .map(|t| (t.name(), t.description()))
         .collect();
-    let bootstrap_max_chars = if owned.agent.resolved.compact_context {
-        Some(crate::agent::system_prompt::COMPACT_BOOTSTRAP_MAX_CHARS)
-    } else {
-        None
-    };
+    let bootstrap_max_chars = crate::agent::system_prompt::bootstrap_max_chars_for(
+        owned.agent.resolved.compact_context,
+        owned.agent.resolved.bootstrap_max_chars,
+    );
     crate::agent::loop_::build_system_prompt_for_turn(
         &config.agent_workspace_dir(alias),
         &owned.model,
