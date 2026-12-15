@@ -59,7 +59,13 @@ fn line(value: &Value, limit: usize) -> Option<String> {
 /// Fixed argument arrays; never a shell and never a caller-selected executable. A helper that
 /// exits non-zero explains itself on stderr ("Ivy is not one of the women you kept"): that is
 /// the phone's message. Anything else is the gateway's problem, said as such.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn invoke(args: &[String]) -> Result<Value, Response> {
     let Some(exe) = std::env::var_os("ZEROCLAW_FILM_CARDS") else {
         return Err(error(

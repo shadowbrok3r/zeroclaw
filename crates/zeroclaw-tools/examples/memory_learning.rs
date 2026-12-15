@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
     let inner = Arc::new(SqliteMemory::with_embedder(
         "sqlite",
         data_dir,
-        Arc::new(zeroclaw_memory::embeddings::OpenAiEmbedding::new(
+        Arc::new(zeroclaw_providers::embedding::OpenAiEmbedding::new(
             embedding["url"].as_str().context("embedding url missing")?,
             "",
             embedding["model"]

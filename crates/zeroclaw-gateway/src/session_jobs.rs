@@ -143,7 +143,13 @@ pub(crate) fn deliverables_from(value: &Value, session: &str) -> Result<Vec<Deli
 }
 
 /// Fixed subcommands and argument arrays; never a shell or a caller-selected executable.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn invoke(
     command: &str,
     session: &str,
