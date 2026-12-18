@@ -2313,7 +2313,7 @@ fn resolve_api_session_key(
 }
 
 /// Display session id used by WebSocket `?session_id=` / event filters.
-fn gateway_display_session_id(session_key: &str) -> &str {
+pub(crate) fn gateway_display_session_id(session_key: &str) -> &str {
     session_key.strip_prefix("gw_").unwrap_or(session_key)
 }
 
@@ -2487,29 +2487,8 @@ pub async fn handle_api_session_message_post(
         )
             .into_response();
     }
-    state.session_queue.advance_generation(&session_key);
-
-    // Match WS `?session_id=` / `event_matches_session` (display id), not the
-    // path string — callers that pass the full `session_key` must still notify
-    // the connected WebSocket.
+    announce_session_message(&state, &session_key, &body.content, "api");
     let display_session_id = gateway_display_session_id(&session_key);
-    let event = serde_json::json!({
-        "type": "message",
-        "session_id": display_session_id,
-        "role": "assistant",
-        "content": body.content.clone(),
-        "source": "api",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-    });
-    let _ = state.event_tx.send(event);
-
-    // Metadata-only lifecycle frame so dashboards refresh message counts.
-    crate::session_events::emit_session_event_from_backend(
-        &state,
-        crate::session_events::SessionEventKind::Update,
-        &session_key,
-    );
-
     Json(serde_json::json!({
         "status": "ok",
         "session_id": display_session_id,
@@ -2520,6 +2499,37 @@ pub async fn handle_api_session_message_post(
         "session_persistence": true,
     }))
     .into_response()
+}
+
+/// Publish a committed assistant message while the writer still owns the session queue.
+pub(crate) fn announce_session_message(
+    state: &AppState,
+    session_key: &str,
+    content: &str,
+    source: &str,
+) {
+    state.session_queue.advance_generation(session_key);
+
+    // Match WS `?session_id=` / `event_matches_session` (display id), not the
+    // path string — callers that pass the full `session_key` must still notify
+    // the connected WebSocket.
+    let display_session_id = gateway_display_session_id(session_key);
+    let event = serde_json::json!({
+        "type": "message",
+        "session_id": display_session_id,
+        "role": "assistant",
+        "content": content,
+        "source": source,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+    });
+    let _ = state.event_tx.send(event);
+
+    // Metadata-only lifecycle frame so dashboards refresh message counts.
+    crate::session_events::emit_session_event_from_backend(
+        state,
+        crate::session_events::SessionEventKind::Update,
+        session_key,
+    );
 }
 
 /// Cancel and drop the in-flight cancel token for the first of `keys` that
@@ -4174,6 +4184,7 @@ pub(crate) mod tests {
             node_registry: Arc::new(nodes::NodeRegistry::new(16)),
             mdns_peer_registry: nodes::mdns::MdnsPeerRegistry::default(),
             session_backend: None,
+            desk: Default::default(),
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
             path_prefix: String::new(),

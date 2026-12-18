@@ -1901,3 +1901,9 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+desk-description = Run coding work in the background on a preconfigured device. Use list for allowed device names, resumable thread IDs and job status. Use start with device and prompt or resume with device, thread_id and prompt. Use only for user-requested coding work. Never include credentials. Return the job ID and continue chatting. The user receives completion, failure or approval alerts in this chat and answers approvals in ZC-Codex.
+desk-unavailable = The coding request is unavailable. Check the device, thread, access and running jobs with list.
+desk-needs-input = Coding job { $job } on { $device } needs your input. Open the thread in ZC-Codex.
+desk-completed = Coding job { $job } on { $device } finished. Review the result in ZC-Codex.
+desk-failed = Coding job { $job } on { $device } failed or lost its connection. Check ZC-Codex before retrying.

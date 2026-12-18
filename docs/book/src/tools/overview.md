@@ -266,6 +266,108 @@ Selected tools also retain these prerequisites:
 | `sop_*` tools | Registered when the SOP runtime is enabled (`sop.sops_dir` set to a non-empty value; unset by default, which disables it; the documented value is `shared/sops`): run and inspect SOPs |
 | `discord_search` | Registered when a Discord alias has `archive` enabled |
 
+### Paired gateway coding desk
+
+The gateway can give selected paired WebSocket agents a `codex_desk` tool.
+It starts a coding turn in the background, leaving the chat available.
+It is disabled unless the gateway process receives `ZEROCLAW_DESK_TARGETS`.
+The default, CLI, background agent and unauthenticated tool registries have
+no desk grant.
+
+1. On the destination machine, set up an authenticated `zc-codexd` through
+   its operator workflow. Choose a fixed project directory. For another host
+   use an authenticated private network or WSS with a trusted certificate.
+   Obtain a separate authorized pairing for the gateway. A saved phone or
+   desktop entry grants the gateway no access.
+2. In the gateway's private service environment, supply the destination's
+   bearer value as `ZC_CODEXD_LAB_TOKEN`. Keep it out of prompts, source,
+   logs, shell arguments, and agent environment passthrough. Use an
+   operator-only service environment file with mode 0600 outside all agent
+   workspaces. Restrict the daemon listener to the intended network.
+3. Set the following single environment variable in that file. Replace the
+   example host and directory. Each device name selects exactly one project.
+   Supply a separate entry for each permitted project or machine.
+
+```ini
+ZEROCLAW_DESK_TARGETS='[{"device":"lab","url":"wss://lab.example.org","cwd":"/srv/projects/sample","token_env":"ZC_CODEXD_LAB_TOKEN","agents":["default","companion"],"workspace_write":true}]'
+```
+
+4. Keep pairing and SQLite session persistence enabled. If an agent has a
+   tool allowlist, add `codex_desk` to it. For explicit gateway confirmation,
+   include `codex_desk` in the profile's `always_ask` list. Keep existing
+   approvals, tool restrictions and agent-specific policies in place.
+   Restart the gateway when no turns are running and reconnect the chat.
+   Remove the grant and restart to revoke a device. Rotate its credential
+   on the daemon as well if needed.
+
+The gateway accepts `wss` or `ws` on numeric loopback and tailnet IPv4
+addresses only. Supply a bare host and port without a path, credentials or
+query. A missing token, invalid target or duplicate alias disables the desk.
+Tokens must be referenced by `ZC_CODEXD_TOKEN` or a named
+`ZC_CODEXD_*_TOKEN` variable. The default sandbox is read-only. Setting
+`workspace_write` permits writes in that project. The desk requests human
+review and no network access. It never answers daemon approvals.
+
+| Request | Tool input |
+| --- | --- |
+| See permitted projects and recent jobs | `{"action":"list"}` |
+| Start work | `{"action":"start","device":"lab","prompt":"Review failing tests"}` |
+| Continue an idle thread | `{"action":"resume","device":"lab","thread_id":"<uuid>","prompt":"Run the focused checks"}` |
+
+Use only for user-requested coding tasks. The prompt goes to the selected
+daemon. A thread must belong to that paired caller, agent, chat and project,
+or appear in an explicit operator `threads` array of approved UUIDs for the
+project. Active threads, other working directories, unsupported approval
+modes and broader sandbox modes are refused. Only one job per alias runs
+at once. A lost connection or two-hour tracking timeout can leave work
+running on the destination. Check ZC-Codex before retrying.
+
+`GET /api/desk/alerts` accepts the initiating gateway bearer and returns
+`enabled` plus newest-first `alerts`. Deduplicate by `id`. Each item has a
+bare `session_id`, `agent`, `job_id`, `device`, `thread_id`, `status`,
+`created_at` and short `content`. The statuses are `completed`, `failed`
+and `needs_input`. Open the thread in ZC-Codex to answer a prompt. A
+`thread_id` can be empty on setup failure. The originating chat receives
+an assistant `message` frame with `source` set to `desk` and an equivalent
+durable history row. Daemon output and approval details stay in ZC-Codex.
+The gateway keeps the latest 128 alerts and 128 jobs in memory. Restart
+clears these lists and implicit resume grants. Persisted chat messages remain.
+
+### Private agent consultation
+
+Use the existing `delegate` tool for ZeroClaw agents. Set `background` to
+`true` for asynchronous work and use `check_result` with its task ID.
+For text-only advice across risk profiles, configure a separate non-agentic
+consultation alias for the destination's model. Give it a fresh workspace,
+no channels or memory, a read-only profile, and no tools. Add just this
+bounded target to the caller's existing roster. For the opposite direction,
+repeat with the other model and its own consultation alias.
+
+```toml
+[risk_profiles.consultation]
+level = "readonly"
+deny_all_tools = true
+
+[runtime_profiles.consultation]
+agentic = false
+
+[agents.companion-consult]
+model_provider = "openai.companion"
+risk_profile = "consultation"
+runtime_profile = "consultation"
+delegate_same_risk_profile = false
+
+[agents.companion-consult.memory]
+backend = "none"
+```
+
+Use a real configured model reference. The caller needs permission to use
+`delegate` and a dedicated risk profile with `delegation_policy.mode = "allow"`.
+For explicit targets only, set `delegate_same_risk_profile = false` on the
+caller and append `{ agent = "companion-consult", mode = "bounded" }` to
+its `delegates` list. This sends a prompt to a separate consultation alias.
+It does not open another agent's private session or grant access to its tools.
+
 ## Built-in schema discovery
 
 Enable `deferred_builtin_tools` on the agent's runtime profile through the ZeroCode Config editor to reduce the built-in tool catalog sent to the model. It defaults to `false`, which preserves eager schema loading. The setting is independent of MCP's `deferred_loading` option.

@@ -3162,6 +3162,43 @@ impl Agent {
         .await
     }
 
+    /// Gateway WebSocket adapter with native registry extensions owned by the transport.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_ws_session_with_capabilities(
+        config: &Config,
+        agent_alias: &str,
+        workspace: &Path,
+        capabilities: &crate::composition::RuntimeCapabilities,
+        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
+        sop_audit: Option<Arc<SopAuditLogger>>,
+        canvas: tools::CanvasStore,
+        live_config: zeroclaw_config::live::LiveConfigHandle,
+        execution: AgentExecutionCapability,
+    ) -> Result<Self> {
+        Self::build_with_capabilities(
+            config,
+            agent_alias,
+            capabilities,
+            None,
+            CapabilityOrigin::Adapter,
+            Some(workspace),
+            true,
+            true,
+            false,
+            false,
+            None,
+            sop_engine,
+            sop_audit,
+            Some(canvas),
+            None,
+            Some(live_config),
+            None,
+            None,
+            Some(execution),
+        )
+        .await
+    }
+
     /// Build an agent whose provider, memory, observer and supplied tools come
     /// from `capabilities` rather than from config factories.
     ///
